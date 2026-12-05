@@ -1,0 +1,6 @@
+{
+  "name": "SolarFix Voice",
+  "description": "Voice-first solar diagnostics, real-time Gemini Live customer support, and FastAPI + Twilio Media Streams operations platform.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

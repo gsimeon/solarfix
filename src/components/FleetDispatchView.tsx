@@ -1,0 +1,597 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  Plus,
+  RefreshCw,
+  Search,
+  Shield,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  ComplianceSettings,
+  DispatchTicket,
+  EpcTenant,
+  FAULT_CATALOG,
+  OemConnector,
+  SolarSite,
+} from '../shared/solarData';
+
+interface FleetDispatchViewProps {
+  sites: SolarSite[];
+  tickets: DispatchTicket[];
+  oemConnectors: OemConnector[];
+  compliance: ComplianceSettings;
+  activeTenant: EpcTenant;
+  onRefreshState: () => void;
+}
+
+export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
+  sites,
+  tickets,
+  oemConnectors,
+  compliance,
+  activeTenant,
+  onRefreshState,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [ticketFilter, setTicketFilter] = useState<
+    'all' | 'scheduled' | 'in_triage' | 'resolved_by_voice'
+  >('all');
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [syncingOemId, setSyncingOemId] = useState<string | null>(null);
+
+  const [newSiteId, setNewSiteId] = useState(sites[0]?.siteId ?? 'SF-1042');
+  const [newPriority, setNewPriority] = useState<'urgent' | 'standard'>('standard');
+  const [newWindow, setNewWindow] = useState('Tomorrow 9:00 AM - 11:00 AM');
+  const [newSummary, setNewSummary] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const tenantSites = useMemo(() => {
+    if (activeTenant.tenantId === 'EPC-ALL') return sites;
+    return sites.filter((s) => s.tenantId === activeTenant.tenantId);
+  }, [sites, activeTenant.tenantId]);
+
+  const tenantTickets = useMemo(() => {
+    if (activeTenant.tenantId === 'EPC-ALL') return tickets;
+    return tickets.filter((t) => t.tenantId === activeTenant.tenantId);
+  }, [tickets, activeTenant.tenantId]);
+
+  const filteredTickets = useMemo(() => {
+    return tenantTickets.filter((t) => {
+      if (ticketFilter !== 'all' && t.status !== ticketFilter) return false;
+      if (!searchQuery.trim()) return true;
+      const q = searchQuery.toLowerCase();
+      return (
+        t.id.toLowerCase().includes(q) ||
+        t.customerName.toLowerCase().includes(q) ||
+        t.siteId.toLowerCase().includes(q) ||
+        t.faultCode.toLowerCase().includes(q)
+      );
+    });
+  }, [tenantTickets, ticketFilter, searchQuery]);
+
+  const handleStatusChange = async (ticketId: string, status: DispatchTicket['status']) => {
+    await fetch(`/api/tickets/${encodeURIComponent(ticketId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+    onRefreshState();
+  };
+
+  const handleCreateTicket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const site = sites.find((s) => s.siteId === newSiteId);
+    setSubmitting(true);
+    try {
+      await fetch('/api/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: site?.tenantId ?? activeTenant.tenantId,
+          siteId: newSiteId,
+          customerName: site?.customerName ?? 'Homeowner',
+          phone: site?.phone ?? 'On file',
+          faultCode: site?.activeFaultCode ?? 'INSPECT',
+          issueSummary: newSummary.trim() || 'Manual dispatch requested by support operator.',
+          priority: newPriority,
+          scheduledWindow: newWindow,
+        }),
+      });
+      setIsModalOpen(false);
+      setNewSummary('');
+      onRefreshState();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSyncOem = async (connectorId: string) => {
+    setSyncingOemId(connectorId);
+    try {
+      await fetch('/api/oem/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connectorId }),
+      });
+      onRefreshState();
+    } finally {
+      setSyncingOemId(null);
+    }
+  };
+
+  const handleCompliancePatch = async (patch: Partial<ComplianceSettings>) => {
+    await fetch('/api/compliance', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    onRefreshState();
+  };
+
+  const handleDownloadWarrantyPacket = async (siteId: string) => {
+    const res = await fetch(`/api/warranty-packet/${encodeURIComponent(siteId)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Warranty_Packet_${siteId}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const resolvedCount = tenantTickets.filter((t) => t.status === 'resolved_by_voice').length;
+  const activeFaultSites = tenantSites.filter((s) => s.activeFaultCode !== null).length;
+
+  return (
+    <div className="space-y-6">
+      {/* Operational KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs text-slate-500">Monitored Fleet ({activeTenant.regionLabel})</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
+            {tenantSites.length}
+          </p>
+          <p className="text-xs text-slate-500 mt-1">{activeTenant.gridStandard}</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs text-slate-500">Active Inverter Faults</p>
+          <p className="text-2xl font-bold text-amber-700 mt-1 font-mono tabular-nums">
+            {activeFaultSites}
+          </p>
+          <p className="text-xs text-slate-500 mt-1">Eligible for voice or outbound triage</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs text-slate-500">Resolved by Voice / WhatsApp</p>
+          <p className="text-2xl font-bold text-emerald-700 mt-1 font-mono tabular-nums">
+            {resolvedCount}
+          </p>
+          <p className="text-xs text-slate-500 mt-1">Truck rolls deflected</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs text-slate-500">Estimated Dispatch Savings</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
+            {activeTenant.currencySymbol}
+            {(resolvedCount * 240).toLocaleString()}
+          </p>
+          <p className="text-xs text-slate-500 mt-1">SLA target: {activeTenant.slaTargetMinutes} min</p>
+        </div>
+      </div>
+
+      {/* Dispatch Queue */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-base font-bold text-slate-900">Technician Dispatch Queue</h2>
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'scheduled', label: 'Scheduled' },
+                  { id: 'in_triage', label: 'In Triage' },
+                  { id: 'resolved_by_voice', label: 'Voice Resolved' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setTicketFilter(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    ticketFilter === tab.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search site, fault, or caller…"
+                className="h-9 pl-9 pr-3 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-600"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsModalOpen(true)}
+              className="h-9 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              New Work Order
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          {filteredTickets.length === 0 ? (
+            <div className="py-12 text-center px-6">
+              <p className="text-sm font-semibold text-slate-900">No matching dispatch tickets</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Adjust your status filter or switch EPC tenant scope.
+              </p>
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                  <th className="py-2.5 px-6">Ticket</th>
+                  <th className="py-2.5 px-4">Site & Customer</th>
+                  <th className="py-2.5 px-4">Fault</th>
+                  <th className="py-2.5 px-4">Summary</th>
+                  <th className="py-2.5 px-4">Technician & Window</th>
+                  <th className="py-2.5 px-6 text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {filteredTickets.map((t) => (
+                  <tr key={t.id} className="hover:bg-slate-50/70">
+                    <td className="py-3.5 px-6 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                      {t.id} · {t.createdAt}
+                    </td>
+                    <td className="py-3.5 px-4 whitespace-nowrap">
+                      <div className="font-medium text-slate-900">{t.customerName}</div>
+                      <div className="text-xs font-mono text-slate-500">{t.siteId}</div>
+                    </td>
+                    <td className="py-3.5 px-4 font-mono text-xs font-semibold text-slate-800 whitespace-nowrap">
+                      {t.faultCode}
+                    </td>
+                    <td className="py-3.5 px-4 text-xs text-slate-600 max-w-sm">
+                      {t.issueSummary}
+                    </td>
+                    <td className="py-3.5 px-4 text-xs text-slate-700 whitespace-nowrap">
+                      <div className="font-medium">{t.assignedTechnician}</div>
+                      <div className="text-slate-500">{t.scheduledWindow}</div>
+                    </td>
+                    <td className="py-3.5 px-6 text-right whitespace-nowrap">
+                      <select
+                        aria-label={`Status for ${t.id}`}
+                        value={t.status}
+                        onChange={(e) =>
+                          void handleStatusChange(
+                            t.id,
+                            e.target.value as DispatchTicket['status']
+                          )
+                        }
+                        className="h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-800"
+                      >
+                        <option value="scheduled">Scheduled</option>
+                        <option value="in_triage">In Triage</option>
+                        <option value="resolved_by_voice">Resolved by Voice</option>
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* Global Inverter Fleet & Warranty Export */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+          <h3 className="text-sm font-bold text-slate-900">
+            Global Fleet Telemetry & OEM Warranty Packets
+          </h3>
+          <span className="text-xs font-mono text-slate-500 tabular-nums">
+            {tenantSites.length} sites
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                <th className="py-2.5 px-6">Site & Region</th>
+                <th className="py-2.5 px-4">Hardware & Grid Standard</th>
+                <th className="py-2.5 px-4 text-right">Voltage / Freq</th>
+                <th className="py-2.5 px-4 text-right">SoC</th>
+                <th className="py-2.5 px-4">State</th>
+                <th className="py-2.5 px-6 text-right">Warranty Packet</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {tenantSites.map((s) => (
+                <tr key={s.siteId} className="hover:bg-slate-50/70">
+                  <td className="py-3 px-6 whitespace-nowrap">
+                    <span className="font-mono font-semibold text-slate-900">{s.siteId}</span>
+                    <span className="text-slate-600 ml-2">{s.customerName}</span>
+                    <span className="text-slate-400 ml-2 font-mono">
+                      {s.region} · {s.preferredLanguage.toUpperCase()}
+                    </span>
+                  </td>
+                  <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                    <div>
+                      {s.inverterBrand} {s.inverterModel}
+                    </div>
+                    <div className="text-slate-400 font-mono">{s.gridStandard}</div>
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                    {s.gridVoltageV.toFixed(1)}V · {s.gridFrequencyHz}Hz
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
+                    {s.batterySocPct}%
+                  </td>
+                  <td className="py-3 px-4 whitespace-nowrap">
+                    {s.activeFaultCode ? (
+                      <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-red-700">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        Fault {s.activeFaultCode}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Online
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-3 px-6 text-right whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadWarrantyPacket(s.siteId)}
+                      className="px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Export JSON
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* OEM Connectors & Global Compliance Governance */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900">
+              OEM Inverter Telemetry Connectors
+            </h3>
+            <span className="text-xs text-slate-500 font-mono">5 Active Adapters</span>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {oemConnectors.map((c) => (
+              <div
+                key={c.id}
+                className="py-3 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">{c.vendor}</p>
+                  <p className="text-xs text-slate-500 font-mono">
+                    {c.apiProtocol} · {c.managedSites.toLocaleString()} sites · Synced {c.lastSyncAt}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingOemId === c.id}
+                  onClick={() => void handleSyncOem(c.id)}
+                  className="h-8 px-3 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${syncingOemId === c.id ? 'animate-spin' : ''}`}
+                  />
+                  {syncingOemId === c.id ? 'Syncing…' : 'Sync Now'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-amber-600" />
+            <h3 className="text-sm font-bold text-slate-900">
+              Global Safety & Privacy Governance
+            </h3>
+          </div>
+
+          <div className="space-y-3 text-xs">
+            <label className="flex items-start justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <div>
+                <p className="font-semibold text-slate-900">PSTN Call Consent Notice</p>
+                <p className="text-slate-500 mt-0.5">
+                  Announce recording & AI triage disclosure at call pickup.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={compliance.announceRecordingConsent}
+                onChange={(e) =>
+                  void handleCompliancePatch({ announceRecordingConsent: e.target.checked })
+                }
+                className="mt-0.5 h-4 w-4 accent-amber-600"
+              />
+            </label>
+
+            <label className="flex items-start justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <div>
+                <p className="font-semibold text-slate-900">PII Transcript Redaction</p>
+                <p className="text-slate-500 mt-0.5">
+                  Mask phone numbers and email addresses in live call logs.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={compliance.redactPiiInTranscripts}
+                onChange={(e) =>
+                  void handleCompliancePatch({ redactPiiInTranscripts: e.target.checked })
+                }
+                className="mt-0.5 h-4 w-4 accent-amber-600"
+              />
+            </label>
+
+            <label className="flex items-start justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <div>
+                <p className="font-semibold text-slate-900">NEC 690 / IEC 62109 Safety Gate</p>
+                <p className="text-slate-500 mt-0.5">
+                  Block remote inverter resets on DC arc-fault codes (e.g. B-114).
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={compliance.enforceNecIecSafetyGate}
+                onChange={(e) =>
+                  void handleCompliancePatch({ enforceNecIecSafetyGate: e.target.checked })
+                }
+                className="mt-0.5 h-4 w-4 accent-amber-600"
+              />
+            </label>
+
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-3">
+              <span className="font-semibold text-slate-900">Data Residency Region</span>
+              <select
+                aria-label="Data Residency Region"
+                value={compliance.gdprDataResidency}
+                onChange={(e) =>
+                  void handleCompliancePatch({
+                    gdprDataResidency: e.target.value as ComplianceSettings['gdprDataResidency'],
+                  })
+                }
+                className="h-8 px-2.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+              >
+                <option value="eu-central">eu-central (Frankfurt · GDPR)</option>
+                <option value="us-west">us-west (Oregon · CCPA)</option>
+                <option value="apac-south">apac-south (Mumbai / Sydney)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-slate-200 space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+              <Wrench className="w-3.5 h-3.5 text-amber-600" />
+              Active Fault Policy Rules
+            </div>
+            {Object.values(FAULT_CATALOG).map((f) => (
+              <div key={f.code} className="text-xs text-slate-600 flex justify-between gap-2">
+                <span className="font-mono text-slate-800">{f.code}</span>
+                <span className="truncate">{f.iecOrNecRule}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Create Work Order Modal */}
+      {isModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">Schedule Technician Dispatch</h3>
+              <button
+                type="button"
+                onClick={() => setIsModalOpen(false)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreateTicket(e)} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Solar Site</label>
+                <select
+                  value={newSiteId}
+                  onChange={(e) => setNewSiteId(e.target.value)}
+                  className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-lg"
+                >
+                  {sites.map((s) => (
+                    <option key={s.siteId} value={s.siteId}>
+                      {s.siteId} · {s.customerName} ({s.region})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Priority</label>
+                  <select
+                    value={newPriority}
+                    onChange={(e) => setNewPriority(e.target.value as 'urgent' | 'standard')}
+                    className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-lg"
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Arrival Window
+                  </label>
+                  <input
+                    type="text"
+                    value={newWindow}
+                    onChange={(e) => setNewWindow(e.target.value)}
+                    className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Issue Summary
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  value={newSummary}
+                  onChange={(e) => setNewSummary(e.target.value)}
+                  placeholder="Describe the fault telemetry or homeowner observation…"
+                  className="w-full p-3 text-sm bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsModalOpen(false)}
+                  className="h-10 px-4 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="h-10 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold"
+                >
+                  {submitting ? 'Creating…' : 'Create Work Order'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
