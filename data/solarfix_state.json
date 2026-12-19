@@ -101,7 +101,7 @@
       "activeFaultCode": "E-031",
       "status": "fault",
       "warrantyActiveUntil": "2035-08-12",
-      "lastTelemetryAt": "Just now",
+      "lastTelemetryAt": "3 mins ago",
       "offlineHours": 2.2
     },
     {
@@ -207,18 +207,7 @@
       "channel": "proactive_outbound"
     }
   ],
-  "toolLogs": [
-    {
-      "id": "TOOL-1796500502528",
-      "timestamp": "07:55:02 PM",
-      "toolName": "oem_sync:oem-sma",
-      "args": {
-        "vendor": "SMA Sunny Portal (ennexOS)"
-      },
-      "resultSummary": "Synced 640 fleet sites via ennexOS REST + VDE Telemetry",
-      "latencyMs": 42
-    }
-  ],
+  "toolLogs": [],
   "callSessions": [
     {
       "id": "CALL-412",
@@ -245,6 +234,34 @@
       "durationSec": 92,
       "estimatedSavingsLabel": "€180 dispatch avoided",
       "summary": "Spanish WhatsApp voice & photo triage confirmed Huawei SUN2000 CT sync."
+    }
+  ],
+  "handoffs": [
+    {
+      "id": "HO-301",
+      "createdAt": "11:12 AM",
+      "siteId": "DE-5012",
+      "customerName": "Lukas Weber",
+      "assignedEngineer": "Maya Lin",
+      "headline": "Munich VDE-AR-N 4105 Overvoltage Persistence — Live German Bridge Ready",
+      "callerSentiment": "concerned",
+      "callerLanguage": "de",
+      "dispatcherLanguage": "en",
+      "keyFacts": [
+        "SMA Sunny Tripower 10.0 reporting E-031 at 254.2V AC (50.01Hz).",
+        "DC Strings 1 & 2 balanced (512V / 509V); Home Storage SoC at 48%.",
+        "Warranty active through 2035-08-12 under HeliosNetz GmbH."
+      ],
+      "alreadyAttempted": [
+        "Verified live telemetry and VDE-AR-N 4105 10-minute rolling voltage rule.",
+        "Prepared exterior AC disconnect reset guidance; caller asked to confirm with a live engineer."
+      ],
+      "recommendedOpeningCallerLang": "Hallo Herr Weber, hier ist Maya Lin von HeliosNetz. Ich habe die Telemetrie Ihrer Anlage DE-5012 vorliegen und helfe Ihnen jetzt direkt beim sicheren Reset.",
+      "recommendedOpeningEnglish": "Hello Mr. Weber, this is Maya Lin from HeliosNetz. I have your DE-5012 telemetry right in front of me and will guide you through the safe reset now.",
+      "safetyWarning": "Keep inverter cover closed; use exterior AC disconnect switch only.",
+      "dispatchDecision": "Hold truck roll pending 45-second breaker cycle; escalate to utility if >253V persists.",
+      "status": "connected",
+      "transcriptExcerpt": "Lukas Weber: Mein SMA Sunny Tripower zeigt wieder Fehler E-031 bei 254 Volt. Kann ein Techniker kurz sprechen?"
     }
   ],
   "oemConnectors": [
@@ -297,7 +314,7 @@
       "authMode": "mTLS + OAuth Client",
       "status": "connected",
       "managedSites": 640,
-      "lastSyncAt": "Just now",
+      "lastSyncAt": "2 mins ago",
       "supportedCommands": [
         "read_grid_profile",
         "soft_reboot",
@@ -347,5 +364,13 @@
     "redactPiiInTranscripts": false,
     "enforceNecIecSafetyGate": true,
     "gdprDataResidency": "eu-central"
-  }
+  },
+  "stormSurge": {
+    "active": false,
+    "stormName": "",
+    "region": "ALL",
+    "triggeredAt": "",
+    "affectedCount": 0
+  },
+  "switchboardQueue": []
 }

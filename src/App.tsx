@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BarChart3,
   BookOpen,
   Cpu,
   Globe2,
+  Languages,
   Menu,
   MessageSquare,
   PhoneCall,
@@ -11,29 +13,46 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AnalyticsSnapshot,
   CallSessionRecord,
   ComplianceSettings,
   DispatchTicket,
   EPC_TENANTS,
+  HandoffBrief,
   INITIAL_CALL_SESSIONS,
   INITIAL_COMPLIANCE_SETTINGS,
   INITIAL_DISPATCH_TICKETS,
+  INITIAL_HANDOFF_BRIEFS,
   INITIAL_OEM_CONNECTORS,
   INITIAL_SOLAR_SITES,
   INITIAL_WHATSAPP_MESSAGES,
   OemConnector,
+  PredictiveRiskSite,
   SolarSite,
+  StormOutageState,
+  StormPrioritySite,
+  SwitchboardCaller,
   ToolExecutionLog,
   WhatsAppMessage,
+  WorkspaceRole,
 } from './shared/solarData';
 import { useGeminiLiveVoice } from './hooks/useGeminiLiveVoice';
 import { LiveCallDesk } from './components/LiveCallDesk';
+import { HumanHandoffView } from './components/HumanHandoffView';
+import { AnalyticsView } from './components/AnalyticsView';
 import { WhatsAppChannelView } from './components/WhatsAppChannelView';
 import { FleetDispatchView } from './components/FleetDispatchView';
 import { TwilioFastApiView } from './components/TwilioFastApiView';
 import { StartupBlueprintView } from './components/StartupBlueprintView';
 
-type NavTab = 'live-desk' | 'whatsapp' | 'fleet' | 'twilio-fastapi' | 'blueprint';
+type NavTab =
+  | 'live-desk'
+  | 'handoff'
+  | 'analytics'
+  | 'whatsapp'
+  | 'fleet'
+  | 'twilio-fastapi'
+  | 'blueprint';
 
 const NAV_ITEMS: Array<{
   id: NavTab;
@@ -41,28 +60,83 @@ const NAV_ITEMS: Array<{
   icon: typeof PhoneCall;
 }> = [
   { id: 'live-desk', label: 'Live Call Desk', icon: PhoneCall },
+  { id: 'handoff', label: 'Handoff & Translate', icon: Languages },
+  { id: 'analytics', label: 'Savings Analytics', icon: BarChart3 },
   { id: 'whatsapp', label: 'WhatsApp & Outbound', icon: MessageSquare },
   { id: 'fleet', label: 'Fleet, OEMs & Rules', icon: Sun },
   { id: 'twilio-fastapi', label: 'Twilio & FastAPI', icon: Cpu },
   { id: 'blueprint', label: 'Startup Blueprint', icon: BookOpen },
 ];
 
+const ROLE_OPTIONS: Array<{ id: WorkspaceRole; label: string; defaultTab: NavTab }> = [
+  { id: 'executive', label: 'Exec', defaultTab: 'analytics' },
+  { id: 'dispatcher', label: 'Dispatch', defaultTab: 'live-desk' },
+  { id: 'field_tech', label: 'Field', defaultTab: 'fleet' },
+];
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('live-desk');
+  const [activeRole, setActiveRole] = useState<WorkspaceRole>(() => {
+    try {
+      const saved = window.localStorage.getItem('solarfix_role');
+      if (saved === 'executive' || saved === 'dispatcher' || saved === 'field_tech') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 'dispatcher';
+  });
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    try {
+      const saved = window.localStorage.getItem('solarfix_role');
+      if (saved === 'executive') return 'analytics';
+      if (saved === 'field_tech') return 'fleet';
+    } catch {
+      // Ignore
+    }
+    return 'live-desk';
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<string>('EPC-ALL');
+  const [activeHandoffSiteId, setActiveHandoffSiteId] = useState<string>('DE-5012');
 
   const [sites, setSites] = useState<SolarSite[]>(INITIAL_SOLAR_SITES);
   const [tickets, setTickets] = useState<DispatchTicket[]>(INITIAL_DISPATCH_TICKETS);
   const [toolLogs, setToolLogs] = useState<ToolExecutionLog[]>([]);
   const [callSessions, setCallSessions] = useState<CallSessionRecord[]>(INITIAL_CALL_SESSIONS);
+  const [handoffs, setHandoffs] = useState<HandoffBrief[]>(INITIAL_HANDOFF_BRIEFS);
+  const [analytics, setAnalytics] = useState<AnalyticsSnapshot | null>(null);
   const [oemConnectors, setOemConnectors] = useState<OemConnector[]>(INITIAL_OEM_CONNECTORS);
   const [whatsappMessages, setWhatsappMessages] = useState<WhatsAppMessage[]>(
     INITIAL_WHATSAPP_MESSAGES
   );
   const [compliance, setCompliance] = useState<ComplianceSettings>(INITIAL_COMPLIANCE_SETTINGS);
+  const [stormSurge, setStormSurge] = useState<StormOutageState>({
+    active: false,
+    stormName: '',
+    region: 'ALL',
+    triggeredAt: '',
+    affectedCount: 0,
+  });
+  const [stormPriorityQueue, setStormPriorityQueue] = useState<StormPrioritySite[]>([]);
+  const [predictiveRisks, setPredictiveRisks] = useState<PredictiveRiskSite[]>([]);
+  const [switchboardQueue, setSwitchboardQueue] = useState<SwitchboardCaller[]>([]);
   const [geminiConfigured, setGeminiConfigured] = useState(true);
   const [resetting, setResetting] = useState(false);
+
+  const handleRoleChange = (nextRole: WorkspaceRole) => {
+    setActiveRole(nextRole);
+    try {
+      window.localStorage.setItem('solarfix_role', nextRole);
+    } catch {
+      // Ignore
+    }
+    const targetTab = ROLE_OPTIONS.find((r) => r.id === nextRole)?.defaultTab;
+    if (targetTab) {
+      setActiveTab(targetTab);
+      setMobileNavOpen(false);
+    }
+  };
 
   const activeTenant =
     EPC_TENANTS.find((t) => t.tenantId === selectedTenantId) ?? EPC_TENANTS[0];
@@ -73,18 +147,30 @@ export default function App() {
       tickets?: DispatchTicket[];
       toolLogs?: ToolExecutionLog[];
       callSessions?: CallSessionRecord[];
+      handoffs?: HandoffBrief[];
+      analytics?: AnalyticsSnapshot;
       oemConnectors?: OemConnector[];
       whatsappMessages?: WhatsAppMessage[];
       compliance?: ComplianceSettings;
+      stormSurge?: StormOutageState;
+      stormPriorityQueue?: StormPrioritySite[];
+      predictiveRisks?: PredictiveRiskSite[];
+      switchboardQueue?: SwitchboardCaller[];
       geminiConfigured?: boolean;
     }) => {
       if (data.sites) setSites(data.sites);
       if (data.tickets) setTickets(data.tickets);
       if (data.toolLogs) setToolLogs(data.toolLogs);
       if (data.callSessions) setCallSessions(data.callSessions);
+      if (data.handoffs) setHandoffs(data.handoffs);
+      if (data.analytics) setAnalytics(data.analytics);
       if (data.oemConnectors) setOemConnectors(data.oemConnectors);
       if (data.whatsappMessages) setWhatsappMessages(data.whatsappMessages);
       if (data.compliance) setCompliance(data.compliance);
+      if (data.stormSurge) setStormSurge(data.stormSurge);
+      if (data.stormPriorityQueue) setStormPriorityQueue(data.stormPriorityQueue);
+      if (data.predictiveRisks) setPredictiveRisks(data.predictiveRisks);
+      if (data.switchboardQueue) setSwitchboardQueue(data.switchboardQueue);
       if (typeof data.geminiConfigured === 'boolean') {
         setGeminiConfigured(data.geminiConfigured);
       }
@@ -138,6 +224,33 @@ export default function App() {
       setResetting(false);
     }
   };
+
+  const handleEscalateToHandoff = useCallback(
+    async (siteId: string, transcriptText: string) => {
+      setActiveHandoffSiteId(siteId);
+      setActiveTab('handoff');
+      const site = sites.find((s) => s.siteId === siteId);
+      try {
+        const res = await fetch('/api/handoff/whisper-brief', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            siteId,
+            transcriptText: transcriptText || undefined,
+            callerLanguage: site?.preferredLanguage ?? 'en',
+            reason: 'Escalated directly from Live Call Desk for lead engineer takeover.',
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.state) applyServerState(data.state);
+        }
+      } catch {
+        // User can retry inside Handoff view
+      }
+    },
+    [applyServerState, sites]
+  );
 
   const currentNavLabel =
     NAV_ITEMS.find((item) => item.id === activeTab)?.label ?? 'Live Call Desk';
@@ -197,6 +310,27 @@ export default function App() {
           </select>
         </div>
 
+        {/* Workspace Role Switcher */}
+        <div className="space-y-1.5">
+          <span className="block px-1 text-xs font-medium text-slate-500">Workspace Role</span>
+          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 border border-slate-200 rounded-lg">
+            {ROLE_OPTIONS.map((role) => (
+              <button
+                key={role.id}
+                type="button"
+                onClick={() => handleRoleChange(role.id)}
+                className={`py-1.5 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  activeRole === role.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {role.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <nav className="space-y-1" aria-label="Workspace sections">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
@@ -225,7 +359,6 @@ export default function App() {
         </nav>
       </div>
 
-      {/* Lead Field Engineer Escalation Contact */}
       <div className="pt-4 border-t border-slate-200 flex items-center gap-3">
         <img
           src="/src/assets/images/field_technician_avatar_1796499531517.jpg"
@@ -255,7 +388,6 @@ export default function App() {
       )}
 
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Bar Contract */}
         <header className="h-14 px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-8 sticky top-0 z-30">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -290,7 +422,7 @@ export default function App() {
           {!geminiConfigured && (
             <div className="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
               GEMINI_API_KEY is not configured in the server environment. Add it in Settings &gt;
-              Secrets to enable live Gemini audio, vision, and diagnostic triage.
+              Secrets to enable live Gemini audio, translation, vision, and whisper briefs.
             </div>
           )}
 
@@ -301,8 +433,28 @@ export default function App() {
               compliance={compliance}
               toolLogs={toolLogs}
               callSessions={callSessions}
+              switchboardQueue={switchboardQueue}
               voiceState={voiceState}
               onStateRefresh={fetchState}
+              onEscalateToHandoff={handleEscalateToHandoff}
+            />
+          )}
+
+          {activeTab === 'handoff' && (
+            <HumanHandoffView
+              sites={sites}
+              handoffs={handoffs}
+              activeHandoffSiteId={activeHandoffSiteId}
+              onRefreshState={fetchState}
+            />
+          )}
+
+          {activeTab === 'analytics' && (
+            <AnalyticsView
+              activeTenant={activeTenant}
+              initialAnalytics={analytics}
+              compliance={compliance}
+              callSessions={callSessions}
             />
           )}
 
@@ -321,7 +473,13 @@ export default function App() {
               tickets={tickets}
               oemConnectors={oemConnectors}
               compliance={compliance}
+              callSessions={callSessions}
+              analytics={analytics}
+              stormSurge={stormSurge}
+              stormPriorityQueue={stormPriorityQueue}
+              predictiveRisks={predictiveRisks}
               activeTenant={activeTenant}
+              activeRole={activeRole}
               onRefreshState={fetchState}
             />
           )}

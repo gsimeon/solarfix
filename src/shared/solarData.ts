@@ -55,6 +55,8 @@ export interface FaultDefinition {
   estimatedTruckRollCostUsd: number;
 }
 
+export type WorkspaceRole = 'executive' | 'dispatcher' | 'field_tech';
+
 export interface DispatchTicket {
   id: string;
   tenantId: string;
@@ -64,12 +66,48 @@ export interface DispatchTicket {
   faultCode: string;
   issueSummary: string;
   priority: 'urgent' | 'standard' | 'resolved_remotely';
-  status: 'scheduled' | 'in_triage' | 'resolved_by_voice';
+  status: 'scheduled' | 'in_triage' | 'resolved_by_voice' | 'completed';
   assignedTechnician: string;
   scheduledWindow: string;
   warrantyCovered: boolean;
   createdAt: string;
-  channel: 'gemini_live_web' | 'twilio_pstn' | 'twilio_whatsapp' | 'proactive_outbound' | 'operator';
+  channel:
+    | 'gemini_live_web'
+    | 'twilio_pstn'
+    | 'twilio_whatsapp'
+    | 'proactive_outbound'
+    | 'human_handoff'
+    | 'operator';
+  resolutionNotes?: string;
+  partsUsed?: string;
+  completedAt?: string;
+  safetyVerified?: boolean;
+  completionPhotoDataUrl?: string;
+}
+
+export interface PredictiveRiskSite {
+  site: SolarSite;
+  riskScore: number;
+  riskTier: 'low' | 'elevated' | 'critical';
+  predictedFaultCode: string | null;
+  estimatedDaysToFailure: string;
+  factors: string[];
+  recommendedAction: string;
+}
+
+export interface SwitchboardCaller {
+  id: string;
+  siteId: string;
+  tenantId: string;
+  callerName: string;
+  language: string;
+  channel: 'twilio_pstn' | 'twilio_whatsapp' | 'browser_live';
+  faultCode: string;
+  urgency: 'critical' | 'high' | 'standard';
+  waitSec: number;
+  status: 'queued' | 'ai_triaging' | 'resolved_by_ai' | 'escalated_human' | 'dispatched';
+  summary: string;
+  aiNote?: string;
 }
 
 export interface ToolExecutionLog {
@@ -81,6 +119,64 @@ export interface ToolExecutionLog {
   latencyMs: number;
 }
 
+export interface CallTranscriptEntry {
+  role: 'caller' | 'agent' | 'tool';
+  text: string;
+  timestamp: string;
+  startSec?: number;
+  endSec?: number;
+}
+
+export interface CallWaveformMarker {
+  id: string;
+  timeSec: number;
+  label: string;
+  kind: 'positive' | 'neutral' | 'concerned' | 'risk';
+  detail: string;
+}
+
+export interface CallSafetyCheck {
+  rule: string;
+  status: 'pass' | 'warn' | 'fail';
+  note: string;
+}
+
+export interface CallQaAudit {
+  overallScore: number;
+  necIecCompliant: boolean;
+  sentiment: 'calm' | 'concerned' | 'urgent' | 'satisfied';
+  summary: string;
+  checks: CallSafetyCheck[];
+  markers: CallWaveformMarker[];
+  auditedAt: string;
+}
+
+export interface HomeownerSmsRecap {
+  id: string;
+  sentAt: string;
+  recipientPhone: string;
+  language: string;
+  message: string;
+  englishSummary?: string;
+  deliveryStatus: 'sent' | 'simulated';
+}
+
+export interface StormOutageState {
+  active: boolean;
+  stormName: string;
+  region: 'ALL' | 'NA' | 'EU' | 'LATAM' | 'APAC';
+  triggeredAt: string;
+  affectedCount: number;
+}
+
+export interface StormPrioritySite {
+  site: SolarSite;
+  priorityScore: number;
+  tier: 'critical' | 'high' | 'medium';
+  reasons: string[];
+  estimatedMinutesToDeplete: number | null;
+}
+
 export interface CallSessionRecord {
   id: string;
   tenantId: string;
@@ -88,11 +184,50 @@ export interface CallSessionRecord {
   callerName: string;
   siteId: string;
   language: string;
-  channel: 'browser_live' | 'twilio_pstn' | 'proactive_outbound' | 'twilio_whatsapp';
-  outcome: 'resolved_remotely' | 'dispatched' | 'active';
+  channel:
+    | 'browser_live'
+    | 'twilio_pstn'
+    | 'proactive_outbound'
+    | 'twilio_whatsapp'
+    | 'human_handoff';
+  outcome: 'resolved_remotely' | 'dispatched' | 'escalated' | 'active';
   durationSec: number;
   estimatedSavingsLabel: string;
   summary: string;
+  recordingAvailable?: boolean;
+  recordingUrl?: string;
+  recordingFormat?: string;
+  recordingSource?: 'live_capture' | 'tts_replay';
+  waveformPeaks?: number[];
+  callerPeaks?: number[];
+  agentPeaks?: number[];
+  transcript?: CallTranscriptEntry[];
+  englishRecordingAvailable?: boolean;
+  englishRecordingUrl?: string;
+  englishWaveformPeaks?: number[];
+  englishTranscript?: CallTranscriptEntry[];
+  qaAudit?: CallQaAudit;
+  smsRecap?: HomeownerSmsRecap;
+}
+
+export interface HandoffBrief {
+  id: string;
+  createdAt: string;
+  siteId: string;
+  customerName: string;
+  assignedEngineer: string;
+  headline: string;
+  callerSentiment: 'calm' | 'concerned' | 'urgent';
+  callerLanguage: Exclude<LanguageCode, 'auto'>;
+  dispatcherLanguage: Exclude<LanguageCode, 'auto'>;
+  keyFacts: string[];
+  alreadyAttempted: string[];
+  recommendedOpeningCallerLang: string;
+  recommendedOpeningEnglish: string;
+  safetyWarning: string;
+  dispatchDecision: string;
+  status: 'whispering' | 'connected' | 'resolved';
+  transcriptExcerpt: string;
 }
 
 export interface OemConnector {
@@ -124,6 +259,43 @@ export interface ComplianceSettings {
   redactPiiInTranscripts: boolean;
   enforceNecIecSafetyGate: boolean;
   gdprDataResidency: 'eu-central' | 'us-west' | 'apac-south';
+}
+
+export interface DailyAnalyticsPoint {
+  day: string;
+  resolvedRemotely: number;
+  dispatched: number;
+  escalated: number;
+  savingsUsd: number;
+  inverterYieldKwh: number;
+  baselineYieldKwh: number;
+  gridExportSavingsUsd: number;
+  faultRatePct: number;
+}
+
+export interface HistoricalFaultRatePoint {
+  day: string;
+  e031RatePct: number;
+  g202RatePct: number;
+  b114RatePct: number;
+  totalFaultRatePct: number;
+}
+
+export interface AnalyticsSnapshot {
+  totalCalls: number;
+  resolvedRemotely: number;
+  dispatchedCount: number;
+  escalatedCount: number;
+  deflectionRatePct: number;
+  totalSavingsUsd: number;
+  avgResolutionSec: number;
+  totalInverterYieldKwh: number;
+  totalGridExportSavingsUsd: number;
+  avgFaultRatePct: number;
+  dailyTrend: DailyAnalyticsPoint[];
+  historicalFaultRates: HistoricalFaultRatePoint[];
+  languageBreakdown: Array<{ language: string; calls: number }>;
+  faultSavingsBreakdown: Array<{ faultCode: string; label: string; savingsUsd: number; count: number }>;
 }
 
 export const EPC_TENANTS: EpcTenant[] = [
@@ -501,6 +673,38 @@ export const INITIAL_CALL_SESSIONS: CallSessionRecord[] = [
   },
 ];
 
+export const INITIAL_HANDOFF_BRIEFS: HandoffBrief[] = [
+  {
+    id: 'HO-301',
+    createdAt: '11:12 AM',
+    siteId: 'DE-5012',
+    customerName: 'Lukas Weber',
+    assignedEngineer: 'Maya Lin',
+    headline: 'Munich VDE-AR-N 4105 Overvoltage Persistence — Live German Bridge Ready',
+    callerSentiment: 'concerned',
+    callerLanguage: 'de',
+    dispatcherLanguage: 'en',
+    keyFacts: [
+      'SMA Sunny Tripower 10.0 reporting E-031 at 254.2V AC (50.01Hz).',
+      'DC Strings 1 & 2 balanced (512V / 509V); Home Storage SoC at 48%.',
+      'Warranty active through 2035-08-12 under HeliosNetz GmbH.',
+    ],
+    alreadyAttempted: [
+      'Verified live telemetry and VDE-AR-N 4105 10-minute rolling voltage rule.',
+      'Prepared exterior AC disconnect reset guidance; caller asked to confirm with a live engineer.',
+    ],
+    recommendedOpeningCallerLang:
+      'Hallo Herr Weber, hier ist Maya Lin von HeliosNetz. Ich habe die Telemetrie Ihrer Anlage DE-5012 vorliegen und helfe Ihnen jetzt direkt beim sicheren Reset.',
+    recommendedOpeningEnglish:
+      'Hello Mr. Weber, this is Maya Lin from HeliosNetz. I have your DE-5012 telemetry right in front of me and will guide you through the safe reset now.',
+    safetyWarning: 'Keep inverter cover closed; use exterior AC disconnect switch only.',
+    dispatchDecision: 'Hold truck roll pending 45-second breaker cycle; escalate to utility if >253V persists.',
+    status: 'connected',
+    transcriptExcerpt:
+      'Lukas Weber: Mein SMA Sunny Tripower zeigt wieder Fehler E-031 bei 254 Volt. Kann ein Techniker kurz sprechen?',
+  },
+];
+
 export const INITIAL_OEM_CONNECTORS: OemConnector[] = [
   {
     id: 'oem-solaredge',
@@ -620,5 +824,63 @@ export const QUICK_SCENARIOS = [
   },
 ];
 
+export const TRANSLATE_QUICK_PHRASES: Array<{
+  id: string;
+  direction: 'caller_to_dispatcher' | 'dispatcher_to_caller';
+  sourceLang: Exclude<LanguageCode, 'auto'>;
+  targetLang: Exclude<LanguageCode, 'auto'>;
+  label: string;
+  text: string;
+}> = [
+  {
+    id: 'de-caller',
+    direction: 'caller_to_dispatcher',
+    sourceLang: 'de',
+    targetLang: 'en',
+    label: 'DE Caller · E-031',
+    text: 'Mein Wechselrichter blinkt rot und zeigt 254 Volt Überspannung. Soll ich den AC-Trennschalter draußen abschalten?',
+  },
+  {
+    id: 'en-dispatch-de',
+    direction: 'dispatcher_to_caller',
+    sourceLang: 'en',
+    targetLang: 'de',
+    label: 'EN Engineer → DE',
+    text: 'Yes, please turn only the exterior AC disconnect switch off, wait 45 seconds, and turn it back on. Do not open the inverter cover.',
+  },
+  {
+    id: 'es-caller',
+    direction: 'caller_to_dispatcher',
+    sourceLang: 'es',
+    targetLang: 'en',
+    label: 'ES Caller · G-202',
+    text: 'Hola, mi sistema no exporta energía desde el mediodía y la batería sigue al sesenta por ciento.',
+  },
+  {
+    id: 'en-dispatch-es',
+    direction: 'dispatcher_to_caller',
+    sourceLang: 'en',
+    targetLang: 'es',
+    label: 'EN Engineer → ES',
+    text: 'Your solar panels are healthy. I am sending a remote gateway reboot right now and confirming export telemetry in thirty seconds.',
+  },
+  {
+    id: 'hi-caller',
+    direction: 'caller_to_dispatcher',
+    sourceLang: 'hi',
+    targetLang: 'en',
+    label: 'HI Caller · Status',
+    text: 'नमस्ते, मेरे इन्वर्टर की स्क्रीन बंद है लेकिन बैटरी इंडिकेटर हरे रंग में चमक रहा है। क्या मुझे तकनीशियन चाहिए?',
+  },
+];
+
 export const SAMPLE_FAULT_IMAGE_PATH =
   '/src/assets/images/sample_inverter_fault_display_1796500219114.jpg';
+
+export const LANGUAGE_LABELS: Record<Exclude<LanguageCode, 'auto'>, string> = {
+  en: 'English',
+  es: 'Español',
+  de: 'Deutsch',
+  pt: 'Português',
+  hi: 'हिन्दी',
+};

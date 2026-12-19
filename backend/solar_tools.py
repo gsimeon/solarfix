@@ -2,6 +2,7 @@
 SolarFix Voice — Solar Site Telemetry, Fault Triage & Dispatch Tools
 Pure Python domain service (no Supabase dependency).
 """
+import copy
 from datetime import datetime
 from typing import Any, Dict, List
 import random
@@ -44,6 +45,14 @@ SOLAR_SITES: Dict[str, Dict[str, Any]] = {
         "warranty_active_until": "2033-03-20",
     },
 }
+
+INITIAL_SOLAR_SITES: Dict[str, Dict[str, Any]] = copy.deepcopy(SOLAR_SITES)
+
+
+def reset_solar_sites() -> None:
+    """Restore SOLAR_SITES to its baseline telemetry snapshot."""
+    SOLAR_SITES.clear()
+    SOLAR_SITES.update(copy.deepcopy(INITIAL_SOLAR_SITES))
 
 FAULT_CATALOG: Dict[str, Dict[str, Any]] = {
     "E-031": {
@@ -141,3 +150,171 @@ def schedule_technician_dispatch(
     }
     DISPATCH_TICKETS.insert(0, ticket)
     return {"ok": True, "ticket": ticket}
+
+
+CALL_SESSIONS: Dict[str, Dict[str, Any]] = {
+    "CALL-412": {
+        "id": "CALL-412",
+        "site_id": "SF-3190",
+        "caller_name": "David Chen",
+        "language": "EN",
+        "channel": "twilio_pstn",
+        "outcome": "resolved_remotely",
+        "duration_sec": 118,
+        "summary": "Verified G-202 CT comms drift, executed remote gateway reboot.",
+    },
+    "CALL-411": {
+        "id": "CALL-411",
+        "site_id": "ES-6104",
+        "caller_name": "Sofía Morales",
+        "language": "ES",
+        "channel": "twilio_whatsapp",
+        "outcome": "resolved_remotely",
+        "duration_sec": 92,
+        "summary": "Spanish WhatsApp voice & photo triage confirmed Huawei SUN2000 CT sync.",
+    },
+}
+
+STORM_SURGE_STATE: Dict[str, Any] = {
+    "active": False,
+    "storm_name": "",
+    "region": "ALL",
+    "triggered_at": "",
+    "affected_count": 0,
+}
+
+
+def compute_storm_priority_queue() -> List[Dict[str, Any]]:
+    ranked: List[Dict[str, Any]] = []
+    for site in SOLAR_SITES.values():
+        fault = site.get("active_fault_code")
+        if not fault:
+            continue
+        score = 20
+        reasons: List[str] = []
+        if fault == "B-114":
+            score += 38
+            reasons.append("Critical DC arc-fault / BMS cutoff (B-114)")
+        elif fault == "E-031":
+            score += 24
+            reasons.append("Grid overvoltage trip (E-031)")
+        elif fault == "G-202":
+            score += 14
+            reasons.append("Export CT comms drift (G-202)")
+
+        soc = int(site.get("battery_soc_pct", 50))
+        if soc <= 20:
+            score += 26
+            reasons.append(f"Low battery reserve ({soc}% SoC)")
+        elif soc <= 40:
+            score += 15
+            reasons.append(f"Moderate battery depletion ({soc}% SoC)")
+
+        voltage = float(site.get("grid_voltage_v", 240.0))
+        if voltage >= 253 or voltage <= 212:
+            score += 8
+            reasons.append(f"Out-of-band grid {voltage:.1f}V")
+
+        clamped = max(1, min(100, score))
+        tier = "critical" if clamped >= 75 else "high" if clamped >= 50 else "medium"
+        ranked.append(
+            {
+                "site": site,
+                "priority_score": clamped,
+                "tier": tier,
+                "reasons": reasons,
+            }
+        )
+    ranked.sort(key=lambda item: item["priority_score"], reverse=True)
+    return ranked
+
+
+def build_warranty_packet(site_id: str) -> Dict[str, Any]:
+    site = SOLAR_SITES.get(site_id.strip().upper())
+    if not site:
+        return {"ok": False, "error": f"Site {site_id} not found"}
+    fault_code = site.get("active_fault_code")
+    related_tickets = [t for t in DISPATCH_TICKETS if t.get("site_id") == site["site_id"]]
+    related_calls = [c for c in CALL_SESSIONS.values() if c.get("site_id") == site["site_id"]]
+    return {
+        "ok": True,
+        "generated_at": datetime.utcnow().isoformat(),
+        "site": site,
+        "fault_definition": FAULT_CATALOG.get(fault_code) if fault_code else None,
+        "dispatch_tickets": related_tickets,
+        "latest_call_session": related_calls[0] if related_calls else None,
+    }
+
+
+def compute_predictive_risk_scores() -> List[Dict[str, Any]]:
+    """Compute explainable 0-99 predictive failure risk scores per solar site."""
+    results: List[Dict[str, Any]] = []
+    for site in SOLAR_SITES.values():
+        score = 12
+        factors: List[str] = []
+        fault = site.get("active_fault_code")
+        predicted_fault = fault
+
+        if fault == "B-114":
+            score += 48
+            factors.append("Active DC arc-fault / BMS cutoff (B-114)")
+        elif fault == "E-031":
+            score += 28
+            factors.append("Active grid overvoltage trip (E-031)")
+        elif fault == "G-202":
+            score += 18
+            factors.append("Export CT comms drift (G-202)")
+
+        dc_delta = abs(float(site.get("dc_string_1_v", 0)) - float(site.get("dc_string_2_v", 0)))
+        if dc_delta >= 120:
+            score += 24
+            factors.append(f"Severe DC string imbalance ({dc_delta:.0f}V delta)")
+            if not predicted_fault:
+                predicted_fault = "B-114"
+        elif dc_delta >= 15:
+            score += 10
+            factors.append(f"Moderate DC string variance ({dc_delta:.1f}V delta)")
+
+        v_drift = abs(float(site.get("grid_voltage_v", 240.0)) - 240.0)
+        if v_drift >= 14:
+            score += 18
+            factors.append(f"Grid voltage excursion ({v_drift:.1f}V vs nominal)")
+            if not predicted_fault:
+                predicted_fault = "E-031"
+        elif v_drift >= 6:
+            score += 8
+            factors.append(f"Elevated grid drift ({v_drift:.1f}V from nominal)")
+
+        soc = int(site.get("battery_soc_pct", 50))
+        if soc <= 20:
+            score += 16
+            factors.append(f"Deep battery reserve ({soc}% SoC)")
+        elif soc <= 40:
+            score += 8
+            factors.append(f"Declining storage headroom ({soc}% SoC)")
+
+        clamped = max(5, min(99, score))
+        tier = "critical" if clamped >= 70 else "elevated" if clamped >= 40 else "low"
+        days = (
+            "Immediate (0-2 days)"
+            if clamped >= 80
+            else "3-7 days"
+            if clamped >= 60
+            else "10-21 days"
+            if clamped >= 40
+            else "45+ days"
+        )
+        results.append(
+            {
+                "site": site,
+                "risk_score": clamped,
+                "risk_tier": tier,
+                "predicted_fault_code": predicted_fault,
+                "estimated_days_to_failure": days,
+                "factors": factors or ["Telemetry nominal"],
+            }
+        )
+    results.sort(key=lambda item: item["risk_score"], reverse=True)
+    return results
+
+

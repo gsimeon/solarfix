@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Copy, Play, Server, PhoneCall } from 'lucide-react';
+import { Check, Copy, Database, Download, Play, Server, PhoneCall } from 'lucide-react';
 
 const FASTAPI_MAIN_SNIPPET = `from fastapi import FastAPI, WebSocket, Request
 from fastapi.responses import Response
@@ -32,6 +32,24 @@ export const TwilioFastApiView: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [twimlResponse, setTwimlResponse] = useState<string | null>(null);
   const [testingTwiml, setTestingTwiml] = useState(false);
+  const [downloadingSql, setDownloadingSql] = useState(false);
+
+  const handleDownloadSqlite = async () => {
+    setDownloadingSql(true);
+    try {
+      const res = await fetch('/api/export/sqlite-schema');
+      const sql = await res.text();
+      const blob = new Blob([sql], { type: 'application/sql;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'solarfix_sqlite_schema.sql';
+      a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setDownloadingSql(false);
+    }
+  };
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-app.run.app';
   const wsOrigin = origin.replace(/^http/, 'ws');
@@ -183,6 +201,36 @@ export const TwilioFastApiView: React.FC = () => {
         <pre className="p-4 bg-slate-900 text-slate-100 rounded-lg text-xs font-mono overflow-x-auto leading-relaxed">
           {FASTAPI_MAIN_SNIPPET}
         </pre>
+      </div>
+
+      {/* Exportable SQLite Schema & FastAPI DB Layer */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start gap-3.5 max-w-2xl">
+          <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+            <Database className="w-5 h-5 text-slate-800" />
+          </div>
+          <div>
+            <p className="text-xs text-slate-500">
+              backend/schema.sql · backend/database.py · Zero External DB Required
+            </p>
+            <h3 className="text-base font-bold text-slate-900 mt-0.5">
+              FastAPI SQLite Schema + Live Session Snapshot
+            </h3>
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+              Export the complete 9-table relational SQLite schema populated with your live demo
+              tenants, sites, dispatches, OEM connectors, and whisper briefs.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={downloadingSql}
+          onClick={() => void handleDownloadSqlite()}
+          className="h-10 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+        >
+          <Download className="w-4 h-4" />
+          {downloadingSql ? 'Exporting…' : 'Download SQLite Schema (.sql)'}
+        </button>
       </div>
     </div>
   );

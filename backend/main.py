@@ -6,32 +6,58 @@ Proactive Outbound Fault Calls, and OEM Adapters into Gemini Live API.
 import asyncio
 import audioop
 import base64
+import binascii
 import json
 import os
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
-from fastapi.responses import Response
+from pathlib import Path
+import re
+from xml.sax.saxutils import escape
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
+from fastapi.responses import FileResponse, Response
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
 
 from oem_adapters import OEM_CONNECTORS, sync_oem_connector
 from solar_tools import (
+    CALL_SESSIONS,
     DISPATCH_TICKETS,
     SOLAR_SITES,
+    STORM_SURGE_STATE,
+    build_warranty_packet,
+    compute_predictive_risk_scores,
+    compute_storm_priority_queue,
     lookup_site_telemetry,
+    reset_solar_sites,
     run_remote_inverter_command,
     schedule_technician_dispatch,
     verify_inverter_fault_code,
 )
+from twilio_security import (
+    is_twilio_verification_enforced,
+    reconstruct_request_url,
+    verify_twilio_signature,
+)
+
+RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
+CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
 
 load_dotenv()
 
 app = FastAPI(title="SolarFix Voice Global API", version="2.0.0")
 
-gemini_client = genai.Client(
-    api_key=os.environ.get("GEMINI_API_KEY"),
-    http_options={"api_version": "v1beta"},
-)
+gemini_client = None
+
+
+def get_gemini_client():
+    """Lazily initialize the Gemini client so module imports work without an API key."""
+    global gemini_client
+    if gemini_client is None:
+        gemini_client = genai.Client(
+            api_key=os.environ.get("GEMINI_API_KEY"),
+            http_options={"api_version": "v1beta"},
+        )
+    return gemini_client
 
 SOLAR_SYSTEM_INSTRUCTION = (
     "You are SolarFix Voice, a multilingual AI Solar Support Engineer serving global EPCs "
@@ -112,13 +138,27 @@ async def trigger_oem_sync(payload: dict) -> dict:
     return sync_oem_connector(payload.get("connector_id", ""))
 
 
+def _enforce_twilio_signature(request: Request, params: dict | None = None) -> None:
+    if not is_twilio_verification_enforced():
+        return
+    signature = request.headers.get("x-twilio-signature", "")
+    url_obj = getattr(request, "url", None)
+    path = getattr(url_obj, "path", "/api/twilio/voice")
+    query = getattr(url_obj, "query", "")
+    full_url = reconstruct_request_url(dict(request.headers), path, query)
+    if not verify_twilio_signature(full_url, params, signature):
+        raise HTTPException(status_code=403, detail="Invalid Twilio webhook signature.")
+
+
 @app.post("/api/twilio/voice")
 async def twilio_voice_webhook(request: Request) -> Response:
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host", "localhost:8000")
+    _enforce_twilio_signature(request, None)
+    raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host", "localhost:8000")
+    safe_host = escape(raw_host.strip().splitlines()[0] if raw_host.strip() else "localhost:8000", {'"': "&quot;"})
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
-    <Stream url="wss://{host}/twilio/media-stream" />
+    <Stream url="wss://{safe_host}/twilio/media-stream" />
   </Connect>
 </Response>"""
     return Response(content=twiml, media_type="application/xml")
@@ -127,8 +167,10 @@ async def twilio_voice_webhook(request: Request) -> Response:
 @app.post("/api/twilio/whatsapp")
 async def twilio_whatsapp_webhook(request: Request) -> Response:
     form = await request.form()
-    body_text = str(form.get("Body", ""))
-    sender = str(form.get("From", "WhatsApp Caller"))
+    params = {str(k): str(v) for k, v in form.items()}
+    _enforce_twilio_signature(request, params)
+    body_text = escape(params.get("Body", ""))
+    sender = escape(params.get("From", "WhatsApp Caller"))
     reply = (
         f"SolarFix Voice received your message from {sender}: '{body_text}'. "
         "Telemetry triage has been queued."
@@ -154,6 +196,167 @@ async def trigger_proactive_outbound(payload: dict) -> dict:
     }
 
 
+def _validate_call_id(call_id: str) -> str:
+    if not CALL_ID_RE.match(call_id):
+        raise HTTPException(status_code=400, detail="Invalid call ID.")
+    return call_id
+
+
+def _resolve_recording_path(call_id: str) -> Path:
+    _validate_call_id(call_id)
+    base_dir = RECORDINGS_DIR.resolve()
+    target = (base_dir / f"{call_id}.wav").resolve()
+    if not str(target).startswith(str(base_dir) + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid recording path.")
+    return target
+
+
+@app.post("/api/recordings/{call_id}")
+async def upload_recording(call_id: str, payload: dict) -> dict:
+    target = _resolve_recording_path(call_id)
+    audio_b64 = str(payload.get("audioBase64", ""))
+    if not audio_b64:
+        raise HTTPException(status_code=400, detail="audioBase64 WAV payload required.")
+    clean_b64 = audio_b64.split(",", 1)[-1].strip()
+    try:
+        wav_bytes = base64.b64decode(clean_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 audio payload.") from exc
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise HTTPException(status_code=400, detail="Invalid WAV payload.")
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(wav_bytes)
+    session = CALL_SESSIONS.setdefault(
+        call_id,
+        {"id": call_id, "site_id": "SF-1042", "caller_name": "Live Caller", "language": "EN"},
+    )
+    session["recording_url"] = f"/api/recordings/{call_id}.wav"
+    session["duration_sec"] = int(payload.get("durationSec", 1))
+    session["waveform_peaks"] = payload.get("waveformPeaks", [])
+    return {"ok": True, "session": session}
+
+
+@app.get("/api/recordings/{call_id}.wav")
+async def stream_recording(call_id: str) -> FileResponse:
+    path = _resolve_recording_path(call_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Recording not found.")
+    return FileResponse(path, media_type="audio/wav", filename=f"{call_id}.wav")
+
+
+@app.post("/api/recordings/{call_id}/qa-audit")
+async def run_recording_qa_audit(call_id: str) -> dict:
+    _validate_call_id(call_id)
+    session = CALL_SESSIONS.get(call_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Call session not found.")
+    prompt = (
+        f"Audit solar call {call_id} ({session.get('summary', '')}) for NEC 690 / IEC 62109 "
+        "safety compliance and caller sentiment. Return compact JSON with overall_score, "
+        "nec_iec_compliant, sentiment, summary, checks, and timestamped markers."
+    )
+    resp = get_gemini_client().models.generate_content(
+        model="gemini-4-hydrogen",
+        contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    audit = json.loads(resp.text or "{}")
+    session["qa_audit"] = audit
+    return {"ok": True, "qa_audit": audit, "session": session}
+
+
+@app.post("/api/recordings/{call_id}/translate-english")
+async def translate_recording_english(call_id: str) -> dict:
+    _validate_call_id(call_id)
+    session = CALL_SESSIONS.get(call_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Call session not found.")
+    prompt = (
+        f"Translate this solar call summary and transcript into clear English JSON "
+        f"(preserve fault codes): {json.dumps(session)}"
+    )
+    resp = get_gemini_client().models.generate_content(
+        model="gemini-4-hydrogen",
+        contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    session["english_transcript"] = json.loads(resp.text or "{}")
+    return {"ok": True, "session": session}
+
+
+@app.post("/api/recordings/{call_id}/sms-recap")
+async def send_recording_sms_recap(call_id: str) -> dict:
+    _validate_call_id(call_id)
+    session = CALL_SESSIONS.get(call_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Call session not found.")
+    prompt = (
+        f"Write a concise <=300 char homeowner SMS recap in {session.get('language', 'EN')} "
+        f"for solar site {session.get('site_id')} summarizing: {session.get('summary', '')}"
+    )
+    resp = get_gemini_client().models.generate_content(model="gemini-4-hydrogen", contents=prompt)
+    recap = {"message": (resp.text or "").strip(), "language": session.get("language", "EN")}
+    session["sms_recap"] = recap
+    return {"ok": True, "sms_recap": recap, "session": session}
+
+
+@app.get("/api/warranty-packet/{site_id}")
+async def get_warranty_packet(site_id: str) -> dict:
+    packet = build_warranty_packet(site_id)
+    if not packet.get("ok"):
+        raise HTTPException(status_code=404, detail=packet.get("error", "Site not found"))
+    return packet
+
+
+@app.get("/api/storm-surge")
+async def get_storm_surge() -> dict:
+    return {
+        "storm_surge": STORM_SURGE_STATE,
+        "priority_queue": compute_storm_priority_queue(),
+    }
+
+
+@app.get("/api/predictive-risks")
+async def get_predictive_risks() -> dict:
+    return {"predictive_risks": compute_predictive_risk_scores()}
+
+
+@app.post("/api/storm-surge/trigger")
+async def trigger_storm_surge(payload: dict) -> dict:
+    preset = str(payload.get("preset", "global"))
+    STORM_SURGE_STATE["active"] = True
+    STORM_SURGE_STATE["storm_name"] = f"{preset.upper()} Grid Disturbance"
+    STORM_SURGE_STATE["region"] = preset.upper() if preset in {"na", "eu"} else "ALL"
+    STORM_SURGE_STATE["affected_count"] = len(SOLAR_SITES)
+    for site in SOLAR_SITES.values():
+        if site["site_id"] == "SF-2088":
+            site["battery_soc_pct"] = 9
+            site["active_fault_code"] = "B-114"
+        elif site["site_id"] == "SF-1042":
+            site["battery_soc_pct"] = 18
+            site["grid_voltage_v"] = 261.4
+            site["active_fault_code"] = "E-031"
+    return {
+        "ok": True,
+        "storm_surge": STORM_SURGE_STATE,
+        "priority_queue": compute_storm_priority_queue(),
+    }
+
+
+@app.post("/api/storm-surge/clear")
+async def clear_storm_surge() -> dict:
+    STORM_SURGE_STATE["active"] = False
+    STORM_SURGE_STATE["storm_name"] = ""
+    STORM_SURGE_STATE["affected_count"] = 0
+    STORM_SURGE_STATE["region"] = "ALL"
+    reset_solar_sites()
+    return {
+        "ok": True,
+        "storm_surge": STORM_SURGE_STATE,
+        "priority_queue": compute_storm_priority_queue(),
+    }
+
+
 @app.websocket("/twilio/media-stream")
 async def twilio_media_stream(websocket: WebSocket) -> None:
     await websocket.accept()
@@ -172,7 +375,7 @@ async def twilio_media_stream(websocket: WebSocket) -> None:
         tools=TOOL_DECLARATIONS,
     )
 
-    async with gemini_client.aio.live.connect(model="gemini-4-live", config=config) as session:
+    async with get_gemini_client().aio.live.connect(model="gemini-4-live", config=config) as session:
         async def receive_from_twilio() -> None:
             nonlocal stream_sid, resample_state_in
             try:
@@ -181,9 +384,15 @@ async def twilio_media_stream(websocket: WebSocket) -> None:
                     data = json.loads(raw)
                     event = data.get("event")
                     if event == "start":
-                        stream_sid = data["start"]["streamSid"]
+                        stream_sid = str(data.get("start", {}).get("streamSid", ""))
                     elif event == "media":
-                        mulaw_bytes = base64.b64decode(data["media"]["payload"])
+                        payload = data.get("media", {}).get("payload", "")
+                        if not payload:
+                            continue
+                        try:
+                            mulaw_bytes = base64.b64decode(payload, validate=True)
+                        except (binascii.Error, ValueError):
+                            continue
                         pcm_8k = audioop.ulaw2lin(mulaw_bytes, 2)
                         pcm_16k, resample_state_in = audioop.ratecv(
                             pcm_8k, 2, 1, 8000, 16000, resample_state_in

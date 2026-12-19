@@ -5,4 +5,7 @@ google-genai>=1.10.0
 twilio>=9.4.0
 pydantic>=2.9.0
 python-dotenv>=1.0.1
+python-multipart>=0.0.12
 audioop-lts>=0.2.1; python_version >= "3.13"
+httpx>=0.27.0
+pytest>=8.3.0

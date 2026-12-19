@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CallAudioRecorder } from '../lib/callAudioRecorder';
 import { LanguageCode, ToolExecutionLog } from '../shared/solarData';
 
 export type VoiceCallStatus = 'idle' | 'connecting' | 'live' | 'error';
@@ -51,6 +52,7 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
   const [transcript, setTranscript] = useState<TranscriptTurn[]>([]);
   const [durationSec, setDurationSec] = useState(0);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [isUploadingRecording, setIsUploadingRecording] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
@@ -65,10 +67,18 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
   const isMutedRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const onStateDirtyRef = useRef(onStateDirty);
+  const recorderRef = useRef<CallAudioRecorder>(new CallAudioRecorder());
+  const callIdRef = useRef<string | null>(null);
+  const transcriptRef = useRef<TranscriptTurn[]>([]);
+  const hasUploadedRef = useRef(false);
 
   useEffect(() => {
     onStateDirtyRef.current = onStateDirty;
   }, [onStateDirty]);
+
+  useEffect(() => {
+    transcriptRef.current = transcript;
+  }, [transcript]);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -186,6 +196,10 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
     const float32 = base64Pcm16ToFloat32(base64Pcm);
     if (float32.length === 0) return;
 
+    if (recorderRef.current.isActive()) {
+      recorderRef.current.appendAgentPcm(float32, 24000);
+    }
+
     let peak = 0;
     for (let i = 0; i < float32.length; i += 8) {
       const v = Math.abs(float32[i]);
@@ -279,10 +293,48 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
     setAudioLevel(0);
   }, [stopAllPlayback, stopCamera]);
 
+  const uploadRecordingIfAny = useCallback(async () => {
+    if (hasUploadedRef.current) return;
+    const activeCallId = callIdRef.current;
+    const artifact = recorderRef.current.finalize();
+    if (!activeCallId || !artifact) return;
+
+    hasUploadedRef.current = true;
+    const transcriptSnapshot = transcriptRef.current.map((t) => ({
+      role: t.role,
+      text: t.text,
+      timestamp: t.timestamp,
+    }));
+
+    setIsUploadingRecording(true);
+    try {
+      const res = await fetch(`/api/recordings/${encodeURIComponent(activeCallId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: artifact.wavBase64,
+          durationSec: artifact.durationSec,
+          waveformPeaks: artifact.waveformPeaks,
+          callerPeaks: artifact.callerPeaks,
+          agentPeaks: artifact.agentPeaks,
+          transcript: transcriptSnapshot,
+        }),
+      });
+      if (res.ok) {
+        onStateDirtyRef.current?.();
+      }
+    } catch {
+      // Non-fatal; call ended cleanly even if upload failed
+    } finally {
+      setIsUploadingRecording(false);
+    }
+  }, []);
+
   const endCall = useCallback(() => {
+    void uploadRecordingIfAny();
     cleanupResources();
     setStatus('idle');
-  }, [cleanupResources]);
+  }, [cleanupResources, uploadRecordingIfAny]);
 
   const startCall = useCallback(
     async (opts?: { voice?: string; language?: LanguageCode; tenantId?: string }) => {
@@ -291,6 +343,8 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
       const chosenTenant = opts?.tenantId || 'EPC-ALL';
 
       cleanupResources();
+      callIdRef.current = null;
+      hasUploadedRef.current = false;
       setErrorMessage(null);
       setStatus('connecting');
       setDurationSec(0);
@@ -324,6 +378,7 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
         ws.onmessage = (event) => {
           const msg = JSON.parse(event.data) as {
             ready?: boolean;
+            callId?: string;
             audio?: string;
             inputTranscript?: string;
             outputTranscript?: string;
@@ -334,6 +389,9 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
           };
 
           if (msg.ready) {
+            callIdRef.current = msg.callId || null;
+            hasUploadedRef.current = false;
+            recorderRef.current.start();
             setStatus('live');
             timerRef.current = window.setInterval(() => {
               setDurationSec((d) => d + 1);
@@ -349,6 +407,9 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
               processor.onaudioprocess = (audioEvent) => {
                 if (isMutedRef.current || ws.readyState !== WebSocket.OPEN) return;
                 const channel = audioEvent.inputBuffer.getChannelData(0);
+                if (recorderRef.current.isActive()) {
+                  recorderRef.current.appendCallerPcm(channel, 16000);
+                }
                 let rms = 0;
                 for (let i = 0; i < channel.length; i += 16) {
                   rms += channel[i] * channel[i];
@@ -386,6 +447,7 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
             cleanupResources();
           }
           if (msg.sessionClosed) {
+            void uploadRecordingIfAny();
             setStatus('idle');
             cleanupResources();
           }
@@ -408,6 +470,7 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
       language,
       playAudioChunk,
       stopAllPlayback,
+      uploadRecordingIfAny,
       voiceName,
     ]
   );
@@ -452,6 +515,7 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
     transcript,
     durationSec,
     audioLevel,
+    isUploadingRecording,
     startCall,
     endCall,
     sendCallerText,

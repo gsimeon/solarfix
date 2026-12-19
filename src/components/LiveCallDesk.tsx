@@ -4,17 +4,25 @@ import {
   Camera,
   CameraOff,
   CheckCircle2,
+  FileDown,
   ImagePlus,
   Mic,
   MicOff,
   Phone,
+  PhoneForwarded,
   PhoneOff,
   PhoneOutgoing,
+  Play,
+  Search,
   Send,
   ShieldCheck,
   Volume2,
   Wrench,
 } from 'lucide-react';
+import { CallRecordingPlayer } from './CallRecordingPlayer';
+import { MultiCallerSwitchboard } from './MultiCallerSwitchboard';
+import { WarrantyClaimReportModal } from './WarrantyClaimReportModal';
+import { exportComplianceAndQaAuditPdf } from '../lib/auditPdfExport';
 import {
   CallSessionRecord,
   ComplianceSettings,
@@ -23,6 +31,7 @@ import {
   QUICK_SCENARIOS,
   SAMPLE_FAULT_IMAGE_PATH,
   SolarSite,
+  SwitchboardCaller,
   ToolExecutionLog,
 } from '../shared/solarData';
 import { TranscriptTurn, VoiceCallStatus } from '../hooks/useGeminiLiveVoice';
@@ -33,6 +42,7 @@ interface LiveCallDeskProps {
   compliance: ComplianceSettings;
   toolLogs: ToolExecutionLog[];
   callSessions: CallSessionRecord[];
+  switchboardQueue: SwitchboardCaller[];
   voiceState: {
     status: VoiceCallStatus;
     errorMessage: string | null;
@@ -50,6 +60,7 @@ interface LiveCallDeskProps {
     transcript: TranscriptTurn[];
     durationSec: number;
     audioLevel: number;
+    isUploadingRecording?: boolean;
     startCall: (opts?: {
       voice?: string;
       language?: LanguageCode;
@@ -59,6 +70,7 @@ interface LiveCallDeskProps {
     sendCallerText: (text: string) => void;
   };
   onStateRefresh: () => void;
+  onEscalateToHandoff: (siteId: string, transcriptText: string) => void;
 }
 
 const VOICE_OPTIONS = [
@@ -95,8 +107,10 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
   compliance,
   toolLogs,
   callSessions,
+  switchboardQueue,
   voiceState,
   onStateRefresh,
+  onEscalateToHandoff,
 }) => {
   const [textInput, setTextInput] = useState('');
   const [selectedSiteId, setSelectedSiteId] = useState<string>(sites[0]?.siteId ?? 'SF-1042');
@@ -104,11 +118,128 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
   const [isSendingFallback, setIsSendingFallback] = useState(false);
   const [isInspectingVision, setIsInspectingVision] = useState(false);
   const [isTriggeringOutbound, setIsTriggeringOutbound] = useState(false);
+  const [selectedRecordingId, setSelectedRecordingId] = useState<string | null>(null);
+  const [generatingReplayId, setGeneratingReplayId] = useState<string | null>(null);
+  const [translatingId, setTranslatingId] = useState<string | null>(null);
+  const [auditingId, setAuditingId] = useState<string | null>(null);
+  const [sendingSmsId, setSendingSmsId] = useState<string | null>(null);
+  const [recordingActionError, setRecordingActionError] = useState<string | null>(null);
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [outcomeFilter, setOutcomeFilter] = useState<string>('all');
+  const [langFilter, setLangFilter] = useState<string>('all');
+  const [warrantyModalSession, setWarrantyModalSession] = useState<CallSessionRecord | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeSite = sites.find((s) => s.siteId === selectedSiteId) ?? sites[0];
   const isLive = voiceState.status === 'live';
   const isConnecting = voiceState.status === 'connecting';
+  const selectedSession =
+    selectedRecordingId
+      ? callSessions.find((c) => c.id === selectedRecordingId) ?? null
+      : null;
+
+  const filteredSessions = callSessions.filter((c) => {
+    if (outcomeFilter !== 'all' && c.outcome !== outcomeFilter) return false;
+    if (langFilter !== 'all' && c.language.toUpperCase() !== langFilter) return false;
+    if (!sessionSearch.trim()) return true;
+    const q = sessionSearch.toLowerCase();
+    const transcriptHit = (c.transcript ?? []).some((t) => t.text.toLowerCase().includes(q));
+    return (
+      c.id.toLowerCase().includes(q) ||
+      c.callerName.toLowerCase().includes(q) ||
+      c.siteId.toLowerCase().includes(q) ||
+      c.summary.toLowerCase().includes(q) ||
+      transcriptHit
+    );
+  });
+
+  const handleGenerateReplay = async (callId: string) => {
+    setGeneratingReplayId(callId);
+    setRecordingActionError(null);
+    try {
+      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/generate-replay`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setRecordingActionError(data.error || 'Failed to generate replay audio.');
+        return;
+      }
+      onStateRefresh();
+    } catch {
+      setRecordingActionError('Network error while generating replay audio.');
+    } finally {
+      setGeneratingReplayId(null);
+    }
+  };
+
+  const handleTranslateEnglish = async (callId: string): Promise<boolean> => {
+    setTranslatingId(callId);
+    setRecordingActionError(null);
+    try {
+      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/translate-english`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setRecordingActionError(data.error || 'Failed to generate English audio.');
+        return false;
+      }
+      onStateRefresh();
+      return true;
+    } catch {
+      setRecordingActionError('Network error while translating recording.');
+      return false;
+    } finally {
+      setTranslatingId(null);
+    }
+  };
+
+  const handleRunQaAudit = async (callId: string) => {
+    setAuditingId(callId);
+    setRecordingActionError(null);
+    try {
+      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/qa-audit`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setRecordingActionError(data.error || 'Failed to run safety audit.');
+        return;
+      }
+      onStateRefresh();
+    } catch {
+      setRecordingActionError('Network error while running safety audit.');
+    } finally {
+      setAuditingId(null);
+    }
+  };
+
+  const handleSendSmsRecap = async (callId: string) => {
+    setSendingSmsId(callId);
+    setRecordingActionError(null);
+    try {
+      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/sms-recap`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setRecordingActionError(data.error || 'Failed to send homeowner SMS recap.');
+        return;
+      }
+      onStateRefresh();
+    } catch {
+      setRecordingActionError('Network error while sending SMS recap.');
+    } finally {
+      setSendingSmsId(null);
+    }
+  };
+
+  const handleSelectRecording = (session: CallSessionRecord) => {
+    if (session.outcome === 'active') return;
+    setRecordingActionError(null);
+    setSelectedRecordingId((prev) => (prev === session.id ? null : session.id));
+  };
 
   const displayedTranscript =
     voiceState.transcript.length > 0 ? voiceState.transcript : fallbackMessages;
@@ -460,12 +591,23 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                 <Volume2 className="w-4 h-4 text-amber-400" />
               </div>
               <div className="min-w-0">
-                <p className="text-xs font-semibold text-white truncate">
-                  {isLive
-                    ? 'Bidirectional Audio + 1 FPS Vision Stream Ready'
-                    : `DID ${activeTenant.twilioDidNumber} · Consent: ${
-                        compliance.announceRecordingConsent ? 'Enforced' : 'Off'
-                      } · Safety Gate: ${compliance.enforceNecIecSafetyGate ? 'Active' : 'Advisory'}`}
+                <p className="text-xs font-semibold text-white truncate flex items-center gap-2">
+                  {isLive ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-red-400 tabular-nums shrink-0">
+                        <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+                        REC {formatDuration(voiceState.durationSec)}
+                      </span>
+                      <span className="text-slate-500">·</span>
+                      <span className="truncate">Bidirectional Audio + 1 FPS Vision Stream Ready</span>
+                    </>
+                  ) : voiceState.isUploadingRecording ? (
+                    <span>Saving dual-speaker call recording…</span>
+                  ) : (
+                    `DID ${activeTenant.twilioDidNumber} · Consent: ${
+                      compliance.announceRecordingConsent ? 'Enforced' : 'Off'
+                    } · Safety Gate: ${compliance.enforceNecIecSafetyGate ? 'Active' : 'Advisory'}`
+                  )}
                 </p>
                 <p className="text-xs text-slate-400 truncate">
                   {voiceState.errorMessage
@@ -765,6 +907,22 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
               </button>
             )}
 
+            <button
+              type="button"
+              onClick={() => {
+                const excerpt = displayedTranscript
+                  .filter((t) => t.role === 'caller' || t.role === 'agent')
+                  .slice(-6)
+                  .map((t) => `${t.role === 'caller' ? 'Caller' : 'AI'}: ${t.text}`)
+                  .join('\n');
+                onEscalateToHandoff(activeSite.siteId, excerpt);
+              }}
+              className="w-full h-10 px-4 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <PhoneForwarded className="w-3.5 h-3.5 text-amber-700" />
+              Escalate to Maya Lin (Whisper Brief + Translate)
+            </button>
+
             <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
               <span className="inline-flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-emerald-600" />
@@ -810,68 +968,225 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
         </div>
       </div>
 
-      {/* Bottom Row: Global Call Sessions */}
+      {/* Multi-Caller Switchboard Queue Simulation */}
+      <MultiCallerSwitchboard
+        callers={switchboardQueue}
+        tenantId={activeTenant.tenantId}
+        onRefreshState={onStateRefresh}
+        onEscalateToHandoff={onEscalateToHandoff}
+      />
+
+      {/* Bottom Row: Global Call Sessions + Waveform Playback */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-          <h3 className="text-sm font-bold text-slate-900">Global Voice & Proactive Sessions</h3>
-          <span className="text-xs text-slate-500 font-mono tabular-nums">
-            {callSessions.length} recorded
-          </span>
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-baseline gap-2.5 min-w-0">
+            <h3 className="text-sm font-bold text-slate-900">Global Voice & Proactive Sessions</h3>
+            <span className="text-xs text-slate-500 hidden sm:inline">
+              Select any completed session to review audio, safety QA, and deliverables
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={sessionSearch}
+                onChange={(e) => setSessionSearch(e.target.value)}
+                placeholder="Search calls or transcript…"
+                className="h-8 pl-8 pr-3 w-48 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-600"
+              />
+            </div>
+            <select
+              aria-label="Filter calls by outcome"
+              value={outcomeFilter}
+              onChange={(e) => setOutcomeFilter(e.target.value)}
+              className="h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
+            >
+              <option value="all">All Outcomes</option>
+              <option value="resolved_remotely">Resolved Remotely</option>
+              <option value="dispatched">Dispatched</option>
+              <option value="escalated">Escalated</option>
+            </select>
+            <select
+              aria-label="Filter calls by language"
+              value={langFilter}
+              onChange={(e) => setLangFilter(e.target.value)}
+              className="h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
+            >
+              <option value="all">All Langs</option>
+              <option value="EN">EN</option>
+              <option value="ES">ES</option>
+              <option value="DE">DE</option>
+              <option value="PT">PT</option>
+              <option value="HI">HI</option>
+            </select>
+            <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap shrink-0 pl-1">
+              {callSessions.filter((c) => c.recordingAvailable).length}/{callSessions.length} audio
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                exportComplianceAndQaAuditPdf({
+                  tenant: activeTenant,
+                  compliance,
+                  callSessions: filteredSessions,
+                  windowLabel: 'Filtered Call Recordings',
+                })
+              }
+              className="h-8 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <FileDown className="w-3.5 h-3.5 text-amber-400" />
+              Audit PDF
+            </button>
+          </div>
         </div>
+
+        {selectedSession && (
+          <CallRecordingPlayer
+            session={selectedSession}
+            redactPii={compliance.redactPiiInTranscripts}
+            compliance={compliance}
+            onClose={() => {
+              setSelectedRecordingId(null);
+              setRecordingActionError(null);
+            }}
+            onGenerateReplay={handleGenerateReplay}
+            onTranslateEnglish={handleTranslateEnglish}
+            onRunQaAudit={handleRunQaAudit}
+            onSendSmsRecap={handleSendSmsRecap}
+            onOpenWarrantyReport={(sess) => setWarrantyModalSession(sess)}
+            isGenerating={generatingReplayId === selectedSession.id}
+            isTranslating={translatingId === selectedSession.id}
+            isAuditing={auditingId === selectedSession.id}
+            isSendingSms={sendingSmsId === selectedSession.id}
+            actionError={recordingActionError}
+          />
+        )}
+
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
-                <th className="py-2.5 px-6">Session</th>
-                <th className="py-2.5 px-4">Caller & Site</th>
-                <th className="py-2.5 px-4">Lang</th>
-                <th className="py-2.5 px-4">Channel</th>
-                <th className="py-2.5 px-4">Outcome</th>
-                <th className="py-2.5 px-6">Impact / Summary</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-sm">
-              {callSessions.map((c) => (
-                <tr key={c.id} className="hover:bg-slate-50/70">
-                  <td className="py-3 px-6 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                    {c.id} · {c.startedAt}
-                  </td>
-                  <td className="py-3 px-4 font-medium text-slate-900 whitespace-nowrap">
-                    {c.callerName}{' '}
-                    <span className="font-mono text-xs text-slate-500">({c.siteId})</span>
-                  </td>
-                  <td className="py-3 px-4 font-mono text-xs text-slate-600 whitespace-nowrap">
-                    {c.language}
-                  </td>
-                  <td className="py-3 px-4 text-xs text-slate-600 whitespace-nowrap">
-                    {c.channel === 'twilio_pstn'
-                      ? 'Twilio PSTN'
-                      : c.channel === 'twilio_whatsapp'
-                        ? 'WhatsApp Business'
-                        : c.channel === 'proactive_outbound'
-                          ? 'Proactive Outbound'
-                          : 'Browser Gemini Live'}
-                  </td>
-                  <td className="py-3 px-4 text-xs font-medium whitespace-nowrap">
-                    {c.outcome === 'resolved_remotely' && (
-                      <span className="text-emerald-700">{c.estimatedSavingsLabel}</span>
-                    )}
-                    {c.outcome === 'dispatched' && (
-                      <span className="text-amber-700">Tech Dispatched</span>
-                    )}
-                    {c.outcome === 'active' && (
-                      <span className="text-slate-900">Active Call</span>
-                    )}
-                  </td>
-                  <td className="py-3 px-6 text-xs text-slate-600 max-w-md truncate">
-                    {c.summary}
-                  </td>
+          {filteredSessions.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-500">
+              No recorded sessions match your search or filters.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                  <th className="py-2.5 px-6">Session</th>
+                  <th className="py-2.5 px-4">Caller & Site</th>
+                  <th className="py-2.5 px-4">Lang</th>
+                  <th className="py-2.5 px-4">Channel</th>
+                  <th className="py-2.5 px-4">Outcome</th>
+                  <th className="py-2.5 px-4">Recording</th>
+                  <th className="py-2.5 px-6">Impact / QA</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {filteredSessions.map((c) => {
+                  const isSelected = selectedRecordingId === c.id;
+                  return (
+                    <tr
+                      key={c.id}
+                      className={`transition-colors ${
+                        isSelected ? 'bg-amber-50/50' : 'hover:bg-slate-50/70'
+                      }`}
+                    >
+                      <td className="py-3 px-6 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                        {c.id} · {c.startedAt}
+                      </td>
+                      <td className="py-3 px-4 font-medium text-slate-900 whitespace-nowrap">
+                        {c.callerName}{' '}
+                        <span className="font-mono text-xs text-slate-500">({c.siteId})</span>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-xs text-slate-600 whitespace-nowrap">
+                        {c.language}
+                        {c.englishRecordingAvailable ? ' · EN' : ''}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600 whitespace-nowrap">
+                        {c.channel === 'twilio_pstn'
+                          ? 'Twilio PSTN'
+                          : c.channel === 'twilio_whatsapp'
+                            ? 'WhatsApp Business'
+                            : c.channel === 'proactive_outbound'
+                              ? 'Proactive Outbound'
+                              : c.channel === 'human_handoff'
+                                ? 'Human Handoff'
+                                : 'Browser Gemini Live'}
+                      </td>
+                      <td className="py-3 px-4 text-xs font-medium whitespace-nowrap">
+                        {c.outcome === 'resolved_remotely' && (
+                          <span className="text-emerald-700">{c.estimatedSavingsLabel}</span>
+                        )}
+                        {c.outcome === 'dispatched' && (
+                          <span className="text-amber-700">Tech Dispatched</span>
+                        )}
+                        {c.outcome === 'escalated' && (
+                          <span className="text-slate-800">Whisper Escalated</span>
+                        )}
+                        {c.outcome === 'active' && (
+                          <span className="text-slate-900">Active Call</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-xs whitespace-nowrap">
+                        {c.outcome === 'active' ? (
+                          <span className="font-mono text-red-600 tabular-nums">Recording…</span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectRecording(c)}
+                            className={`inline-flex items-center gap-1.5 font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              isSelected
+                                ? 'text-amber-800'
+                                : c.recordingAvailable
+                                  ? 'text-slate-900 hover:text-amber-700'
+                                  : 'text-slate-500 hover:text-slate-900'
+                            }`}
+                          >
+                            <Play
+                              className={`w-3.5 h-3.5 ${
+                                c.recordingAvailable ? 'text-amber-600 fill-amber-600/20' : 'text-slate-400'
+                              }`}
+                            />
+                            {isSelected
+                              ? 'Reviewing'
+                              : c.recordingAvailable
+                                ? `Play · ${formatDuration(c.durationSec)}`
+                                : 'Review'}
+                          </button>
+                        )}
+                      </td>
+                      <td className="py-3 px-6 text-xs text-slate-600 max-w-md truncate">
+                        {c.qaAudit && (
+                          <span
+                            className={`font-mono font-semibold mr-2 tabular-nums ${
+                              c.qaAudit.necIecCompliant ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            QA {c.qaAudit.overallScore}
+                          </span>
+                        )}
+                        {c.smsRecap && (
+                          <span className="font-mono text-amber-700 mr-2">SMS</span>
+                        )}
+                        {c.summary}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
+
+      {warrantyModalSession && (
+        <WarrantyClaimReportModal
+          siteId={warrantyModalSession.siteId === 'Pending' ? activeSite.siteId : warrantyModalSession.siteId}
+          sessionOverride={warrantyModalSession}
+          onClose={() => setWarrantyModalSession(null)}
+        />
+      )}
     </div>
   );
 };

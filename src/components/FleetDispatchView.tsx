@@ -1,8 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
-  Download,
+  ClipboardCheck,
+  CloudLightning,
+  FileDown,
+  FileText,
+  PhoneOutgoing,
   Plus,
   RefreshCw,
   Search,
@@ -11,20 +16,35 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AnalyticsSnapshot,
+  CallSessionRecord,
   ComplianceSettings,
   DispatchTicket,
   EpcTenant,
   FAULT_CATALOG,
   OemConnector,
+  PredictiveRiskSite,
   SolarSite,
+  StormOutageState,
+  StormPrioritySite,
+  WorkspaceRole,
 } from '../shared/solarData';
+import { exportComplianceAndQaAuditPdf } from '../lib/auditPdfExport';
+import { FieldTechSignOffModal } from './FieldTechSignOffModal';
+import { WarrantyClaimReportModal } from './WarrantyClaimReportModal';
 
 interface FleetDispatchViewProps {
   sites: SolarSite[];
   tickets: DispatchTicket[];
   oemConnectors: OemConnector[];
   compliance: ComplianceSettings;
+  callSessions: CallSessionRecord[];
+  analytics: AnalyticsSnapshot | null;
+  stormSurge: StormOutageState;
+  stormPriorityQueue: StormPrioritySite[];
+  predictiveRisks: PredictiveRiskSite[];
   activeTenant: EpcTenant;
+  activeRole: WorkspaceRole;
   onRefreshState: () => void;
 }
 
@@ -33,15 +53,29 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
   tickets,
   oemConnectors,
   compliance,
+  callSessions,
+  analytics,
+  stormSurge,
+  stormPriorityQueue,
+  predictiveRisks,
   activeTenant,
+  activeRole,
   onRefreshState,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [ticketFilter, setTicketFilter] = useState<
-    'all' | 'scheduled' | 'in_triage' | 'resolved_by_voice'
+    'all' | 'scheduled' | 'in_triage' | 'resolved_by_voice' | 'completed'
   >('all');
+  const [riskFilter, setRiskFilter] = useState<'all' | 'critical' | 'elevated'>('all');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [signOffTicket, setSignOffTicket] = useState<DispatchTicket | null>(null);
+  const [schedulingRiskSiteId, setSchedulingRiskSiteId] = useState<string | null>(null);
+  const [riskNotice, setRiskNotice] = useState<string | null>(null);
   const [syncingOemId, setSyncingOemId] = useState<string | null>(null);
+  const [stormPreset, setStormPreset] = useState<'global' | 'na' | 'eu'>('global');
+  const [stormBusy, setStormBusy] = useState(false);
+  const [stormNotice, setStormNotice] = useState<string | null>(null);
+  const [warrantySiteId, setWarrantySiteId] = useState<string | null>(null);
 
   const [newSiteId, setNewSiteId] = useState(sites[0]?.siteId ?? 'SF-1042');
   const [newPriority, setNewPriority] = useState<'urgent' | 'standard'>('standard');
@@ -132,24 +166,135 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
     onRefreshState();
   };
 
-  const handleDownloadWarrantyPacket = async (siteId: string) => {
-    const res = await fetch(`/api/warranty-packet/${encodeURIComponent(siteId)}`);
-    if (!res.ok) return;
-    const data = await res.json();
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Warranty_Packet_${siteId}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleTriggerStorm = async () => {
+    setStormBusy(true);
+    setStormNotice(null);
+    try {
+      const res = await fetch('/api/storm-surge/trigger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset: stormPreset }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { stormSurge?: StormOutageState };
+        setStormNotice(
+          `${data.stormSurge?.stormName ?? 'Storm surge'} active — ${data.stormSurge?.affectedCount ?? 0} sites prioritized.`
+        );
+        onRefreshState();
+      }
+    } finally {
+      setStormBusy(false);
+    }
   };
 
-  const resolvedCount = tenantTickets.filter((t) => t.status === 'resolved_by_voice').length;
+  const handleDispatchStormWave = async () => {
+    setStormBusy(true);
+    setStormNotice(null);
+    try {
+      const res = await fetch('/api/storm-surge/dispatch-wave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ count: 3 }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { dispatched?: number };
+        setStormNotice(
+          `Placed ${data.dispatched ?? 0} prioritized outbound triage calls (recoverable faults cleared remotely).`
+        );
+        onRefreshState();
+      }
+    } finally {
+      setStormBusy(false);
+    }
+  };
+
+  const handleClearStorm = async () => {
+    setStormBusy(true);
+    setStormNotice(null);
+    try {
+      await fetch('/api/storm-surge/clear', { method: 'POST' });
+      onRefreshState();
+    } finally {
+      setStormBusy(false);
+    }
+  };
+
+  const scopedStormQueue = useMemo(() => {
+    if (activeTenant.tenantId === 'EPC-ALL') return stormPriorityQueue;
+    return stormPriorityQueue.filter((item) => item.site.tenantId === activeTenant.tenantId);
+  }, [stormPriorityQueue, activeTenant.tenantId]);
+
+  const scopedRisks = useMemo(() => {
+    const base =
+      activeTenant.tenantId === 'EPC-ALL'
+        ? predictiveRisks
+        : predictiveRisks.filter((item) => item.site.tenantId === activeTenant.tenantId);
+    if (riskFilter === 'all') return base;
+    return base.filter((item) => item.riskTier === riskFilter);
+  }, [predictiveRisks, activeTenant.tenantId, riskFilter]);
+
+  const handleSchedulePreventiveVisit = async (risk: PredictiveRiskSite) => {
+    setSchedulingRiskSiteId(risk.site.siteId);
+    setRiskNotice(null);
+    try {
+      const res = await fetch('/api/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: risk.site.tenantId,
+          siteId: risk.site.siteId,
+          customerName: risk.site.customerName,
+          phone: risk.site.phone,
+          faultCode: risk.predictedFaultCode || 'PREVENT',
+          issueSummary: `Preventive visit (risk score ${risk.riskScore}/100): ${risk.recommendedAction}`,
+          priority: risk.riskTier === 'critical' ? 'urgent' : 'standard',
+          scheduledWindow:
+            risk.riskTier === 'critical' ? 'Today 2:00 PM - 4:00 PM' : 'Next Available Slot',
+        }),
+      });
+      if (res.ok) {
+        setRiskNotice(`Scheduled preventive inspection ticket for ${risk.site.siteId}.`);
+        onRefreshState();
+      }
+    } finally {
+      setSchedulingRiskSiteId(null);
+    }
+  };
+
+  const resolvedCount = tenantTickets.filter(
+    (t) => t.status === 'resolved_by_voice' || t.status === 'completed'
+  ).length;
+  const openFieldTickets = tenantTickets.filter(
+    (t) => t.status === 'scheduled' || t.status === 'in_triage'
+  );
   const activeFaultSites = tenantSites.filter((s) => s.activeFaultCode !== null).length;
 
   return (
     <div className="space-y-6">
+      {activeRole === 'field_tech' && (
+        <div className="bg-slate-900 text-white rounded-xl px-6 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-bold">
+              Field Technician Workspace · {openFieldTickets.length} open work order
+              {openFieldTickets.length === 1 ? '' : 's'}
+            </p>
+            <p className="text-xs text-slate-300 mt-0.5">
+              Click <span className="font-semibold text-amber-400">Sign Off</span> on any scheduled ticket below to record voice notes, parts used, after-repair photo, and NEC/IEC safety verification.
+            </p>
+          </div>
+          {openFieldTickets[0] && (
+            <button
+              type="button"
+              onClick={() => setSignOffTicket(openFieldTickets[0])}
+              className="h-9 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <ClipboardCheck className="w-3.5 h-3.5" />
+              Sign Off {openFieldTickets[0].id}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Operational KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -183,6 +328,158 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
         </div>
       </div>
 
+      {/* Live Storm-Surge Outage Queue & Triage Prioritization */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <CloudLightning
+              className={`w-4 h-4 mt-0.5 shrink-0 ${
+                stormSurge.active ? 'text-red-600' : 'text-amber-600'
+              }`}
+            />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900">
+                  Live Storm-Surge Outage Queue & Triage Prioritization
+                </h2>
+                {stormSurge.active && (
+                  <span className="font-mono text-xs font-semibold text-red-700">
+                    · Active: {stormSurge.stormName} ({stormSurge.triggeredAt})
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {stormNotice ||
+                  'Sites ranked automatically by NEC/IEC fault severity, battery SoC depletion, offline hours, and grid voltage excursion.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!stormSurge.active ? (
+              <>
+                <select
+                  aria-label="Storm surge scenario"
+                  value={stormPreset}
+                  onChange={(e) => setStormPreset(e.target.value as 'global' | 'na' | 'eu')}
+                  className="h-9 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
+                >
+                  <option value="global">Global Grid Disturbance</option>
+                  <option value="na">NA Heatwave Grid Surge</option>
+                  <option value="eu">EU Alpine Windstorm</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={stormBusy}
+                  onClick={() => void handleTriggerStorm()}
+                  className="h-9 px-3.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <CloudLightning className="w-3.5 h-3.5" />
+                  Simulate Storm Surge
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={stormBusy || scopedStormQueue.length === 0}
+                  onClick={() => void handleDispatchStormWave()}
+                  className="h-9 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <PhoneOutgoing className="w-3.5 h-3.5 text-amber-400" />
+                  Call Top 3 Priority Sites
+                </button>
+                <button
+                  type="button"
+                  disabled={stormBusy}
+                  onClick={() => void handleClearStorm()}
+                  className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0"
+                >
+                  Clear Surge
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          {scopedStormQueue.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500">
+              All monitored sites in this region are currently online. Trigger a storm surge above to test triage scoring.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                  <th className="py-2.5 px-6">Priority Score</th>
+                  <th className="py-2.5 px-4">Site & Homeowner</th>
+                  <th className="py-2.5 px-4">Fault & Battery</th>
+                  <th className="py-2.5 px-4">Triage Factors</th>
+                  <th className="py-2.5 px-6 text-right">Deliverable</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {scopedStormQueue.map((item) => (
+                  <tr key={item.site.siteId} className="hover:bg-slate-50/70">
+                    <td className="py-3 px-6 whitespace-nowrap">
+                      <span
+                        className={`font-mono font-bold tabular-nums text-sm ${
+                          item.tier === 'critical'
+                            ? 'text-red-700'
+                            : item.tier === 'high'
+                              ? 'text-amber-700'
+                              : 'text-slate-700'
+                        }`}
+                      >
+                        {item.priorityScore}
+                      </span>
+                      <span className="text-slate-400 font-mono"> / 100</span>
+                      <span className="ml-2 uppercase tracking-wide text-[10px] font-semibold text-slate-500">
+                        {item.tier}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <span className="font-mono font-semibold text-slate-900">
+                        {item.site.siteId}
+                      </span>
+                      <span className="text-slate-700 ml-2">{item.site.customerName}</span>
+                      <span className="text-slate-400 ml-1.5 font-mono">
+                        {item.site.preferredLanguage.toUpperCase()}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap text-slate-700">
+                      <span className={item.site.activeFaultCode === 'B-114' ? 'text-red-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                        {item.site.activeFaultCode}
+                      </span>
+                      <span className="text-slate-300 mx-1.5">·</span>
+                      {item.site.batterySocPct}% SoC
+                      {item.estimatedMinutesToDeplete && (
+                        <span className="text-slate-500 ml-1.5">
+                          (~{item.estimatedMinutesToDeplete}m left)
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-slate-600 max-w-md truncate">
+                      {item.reasons.join(' · ')}
+                    </td>
+                    <td className="py-3 px-6 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setWarrantySiteId(item.site.siteId)}
+                        className="px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-slate-500" />
+                        Warranty Report
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
       {/* Dispatch Queue */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
@@ -195,6 +492,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
                   { id: 'scheduled', label: 'Scheduled' },
                   { id: 'in_triage', label: 'In Triage' },
                   { id: 'resolved_by_voice', label: 'Voice Resolved' },
+                  { id: 'completed', label: 'Completed' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -269,28 +567,170 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
                       {t.faultCode}
                     </td>
                     <td className="py-3.5 px-4 text-xs text-slate-600 max-w-sm">
-                      {t.issueSummary}
+                      <div>{t.issueSummary}</div>
+                      {t.status === 'completed' && t.resolutionNotes && (
+                        <div className="mt-1 text-[11px] text-emerald-700 font-medium">
+                          Signed off{t.completedAt ? ` (${t.completedAt})` : ''}: {t.resolutionNotes}
+                          {t.partsUsed ? ` · Parts: ${t.partsUsed}` : ''}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-xs text-slate-700 whitespace-nowrap">
                       <div className="font-medium">{t.assignedTechnician}</div>
                       <div className="text-slate-500">{t.scheduledWindow}</div>
                     </td>
                     <td className="py-3.5 px-6 text-right whitespace-nowrap">
-                      <select
-                        aria-label={`Status for ${t.id}`}
-                        value={t.status}
-                        onChange={(e) =>
-                          void handleStatusChange(
-                            t.id,
-                            e.target.value as DispatchTicket['status']
-                          )
-                        }
-                        className="h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-800"
+                      <div className="inline-flex items-center gap-2">
+                        <select
+                          aria-label={`Status for ${t.id}`}
+                          value={t.status}
+                          onChange={(e) =>
+                            void handleStatusChange(
+                              t.id,
+                              e.target.value as DispatchTicket['status']
+                            )
+                          }
+                          className="h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-800"
+                        >
+                          <option value="scheduled">Scheduled</option>
+                          <option value="in_triage">In Triage</option>
+                          <option value="resolved_by_voice">Resolved by Voice</option>
+                          <option value="completed">Completed</option>
+                        </select>
+                        {t.status !== 'completed' && t.status !== 'resolved_by_voice' && (
+                          <button
+                            type="button"
+                            onClick={() => setSignOffTicket(t)}
+                            className="h-8 px-2.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                          >
+                            <ClipboardCheck className="w-3.5 h-3.5 text-amber-400" />
+                            Sign Off
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* Predictive Failure Risk Radar */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <Activity className="w-4 h-4 text-amber-600 shrink-0" />
+              <h3 className="text-sm font-bold text-slate-900">
+                Predictive Failure Risk Scoring
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {riskNotice ||
+                'Sites scored 0–99 from DC string imbalance, grid voltage drift, battery SoC reserve, and repeat dispatch history.'}
+            </p>
+          </div>
+
+          <div className="inline-flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200 shrink-0">
+            {(
+              [
+                { id: 'all', label: 'All Sites' },
+                { id: 'critical', label: 'Critical' },
+                { id: 'elevated', label: 'Elevated' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setRiskFilter(opt.id)}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
+                  riskFilter === opt.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          {scopedRisks.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500">
+              No sites currently match this risk tier filter.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                  <th className="py-2.5 px-6">Risk Score</th>
+                  <th className="py-2.5 px-4">Site &amp; Inverter</th>
+                  <th className="py-2.5 px-4">Failure Window</th>
+                  <th className="py-2.5 px-4">Leading Risk Signals</th>
+                  <th className="py-2.5 px-6 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {scopedRisks.map((r) => (
+                  <tr key={r.site.siteId} className="hover:bg-slate-50/70">
+                    <td className="py-3 px-6 whitespace-nowrap">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={`font-mono font-bold tabular-nums text-sm w-7 ${
+                            r.riskTier === 'critical'
+                              ? 'text-red-700'
+                              : r.riskTier === 'elevated'
+                                ? 'text-amber-700'
+                                : 'text-emerald-700'
+                          }`}
+                        >
+                          {r.riskScore}
+                        </span>
+                        <div className="w-20 h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              r.riskTier === 'critical'
+                                ? 'bg-red-600'
+                                : r.riskTier === 'elevated'
+                                  ? 'bg-amber-600'
+                                  : 'bg-emerald-600'
+                            }`}
+                            style={{ width: `${r.riskScore}%` }}
+                          />
+                        </div>
+                        <span className="capitalize text-slate-500">{r.riskTier}</span>
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <span className="font-mono font-semibold text-slate-900">
+                        {r.site.siteId}
+                      </span>
+                      <span className="text-slate-600 ml-2">{r.site.customerName}</span>
+                      {r.predictedFaultCode && (
+                        <span className="ml-2 font-mono text-amber-700">
+                          {r.predictedFaultCode}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-700 whitespace-nowrap">
+                      {r.estimatedDaysToFailure}
+                    </td>
+                    <td className="py-3 px-4 text-slate-600 max-w-md truncate">
+                      {r.factors.join(' · ')}
+                    </td>
+                    <td className="py-3 px-6 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        disabled={schedulingRiskSiteId === r.site.siteId}
+                        onClick={() => void handleSchedulePreventiveVisit(r)}
+                        className="h-7 px-2.5 rounded-md border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700 inline-flex items-center gap-1 disabled:opacity-60"
                       >
-                        <option value="scheduled">Scheduled</option>
-                        <option value="in_triage">In Triage</option>
-                        <option value="resolved_by_voice">Resolved by Voice</option>
-                      </select>
+                        <Plus className="w-3 h-3 text-amber-600" />
+                        {schedulingRiskSiteId === r.site.siteId ? 'Scheduling…' : 'Preventive Visit'}
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -360,11 +800,11 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
                   <td className="py-3 px-6 text-right whitespace-nowrap">
                     <button
                       type="button"
-                      onClick={() => void handleDownloadWarrantyPacket(s.siteId)}
+                      onClick={() => setWarrantySiteId(s.siteId)}
                       className="px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5"
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      Export JSON
+                      <FileText className="w-3.5 h-3.5 text-amber-600" />
+                      Warranty Report
                     </button>
                   </td>
                 </tr>
@@ -413,11 +853,33 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
         </div>
 
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <Shield className="w-4 h-4 text-amber-600" />
-            <h3 className="text-sm font-bold text-slate-900">
-              Global Safety & Privacy Governance
-            </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-amber-600" />
+              <h3 className="text-sm font-bold text-slate-900">
+                Global Safety &amp; Privacy Governance
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const scoped =
+                  activeTenant.tenantId === 'EPC-ALL'
+                    ? callSessions
+                    : callSessions.filter((s) => s.tenantId === activeTenant.tenantId);
+                exportComplianceAndQaAuditPdf({
+                  tenant: activeTenant,
+                  compliance,
+                  callSessions: scoped,
+                  analytics,
+                  windowLabel: '14-Day Rolling Window',
+                });
+              }}
+              className="h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <FileDown className="w-3.5 h-3.5 text-amber-400" />
+              Export Audit PDF
+            </button>
           </div>
 
           <div className="space-y-3 text-xs">
@@ -591,6 +1053,21 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {warrantySiteId && (
+        <WarrantyClaimReportModal
+          siteId={warrantySiteId}
+          onClose={() => setWarrantySiteId(null)}
+        />
+      )}
+
+      {signOffTicket && (
+        <FieldTechSignOffModal
+          ticket={signOffTicket}
+          onClose={() => setSignOffTicket(null)}
+          onCompleted={onRefreshState}
+        />
       )}
     </div>
   );
