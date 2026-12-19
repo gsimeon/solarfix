@@ -4,8 +4,10 @@ import {
   AnalyticsSnapshot,
   CallSessionRecord,
   ComplianceSettings,
+  DATA_RESIDENCY_LABELS,
   EpcTenant,
   FAULT_CATALOG,
+  JURISDICTION_COMPLIANCE_MATRIX,
 } from '../shared/solarData';
 
 interface AuditPdfOptions {
@@ -24,10 +26,25 @@ const AMBER_600: [number, number, number] = [217, 119, 6];
 const EMERALD_700: [number, number, number] = [4, 120, 87];
 const RED_700: [number, number, number] = [185, 28, 28];
 
-function maskPii(text: string): string {
-  return text
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function maskPii(text: string, extraNames: string[] = []): string {
+  let out = text
     .replace(/\+?\d[\d\s\-()]{7,}\d/g, '[REDACTED PHONE]')
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED EMAIL]');
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED EMAIL]')
+    .replace(
+      /\b\d{1,5}\s+[A-Za-zÀ-ÿ0-9.'-]+(?:\s+[A-Za-zÀ-ÿ0-9.'-]+){0,3}\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Vista|Ct|Court|Pl|Place|Strasse|Straße|Rue|Calle|Av\.?)\b\.?/gi,
+      '[REDACTED ADDRESS]'
+    );
+  for (const name of extraNames) {
+    const trimmed = name.trim();
+    if (trimmed.length >= 2) {
+      out = out.replace(new RegExp(`\\b${escapeRegex(trimmed)}\\b`, 'gi'), '[REDACTED NAME]');
+    }
+  }
+  return out;
 }
 
 function formatClock(sec: number): string {
@@ -94,23 +111,17 @@ function drawHeaderBanner(
 }
 
 function buildComplianceRows(compliance: ComplianceSettings): string[][] {
-  const residencyLabels: Record<ComplianceSettings['gdprDataResidency'], string> = {
-    'eu-central': 'eu-central (Frankfurt · GDPR)',
-    'us-west': 'us-west (Oregon · CCPA)',
-    'apac-south': 'apac-south (Mumbai / Sydney)',
-  };
-
   return [
     [
       'PSTN Call Consent Notice',
       'Announce recording & AI triage disclosure at call pickup',
-      'FCC / GDPR Art. 13',
+      'FCC / GDPR Art. 13 / LGPD / DPDP',
       compliance.announceRecordingConsent ? 'ENABLED' : 'DISABLED',
     ],
     [
       'PII Transcript Redaction',
-      'Mask phone numbers and emails in logs & audit exports',
-      'GDPR / CCPA Privacy',
+      'Mask phone numbers, emails, caller names, and street addresses in exports',
+      'GDPR / CCPA / APPI / PDPL',
       compliance.redactPiiInTranscripts ? 'ENABLED' : 'DISABLED',
     ],
     [
@@ -122,7 +133,7 @@ function buildComplianceRows(compliance: ComplianceSettings): string[][] {
     [
       'Data Residency Region',
       'Primary storage region for call records & audit artifacts',
-      residencyLabels[compliance.gdprDataResidency],
+      DATA_RESIDENCY_LABELS[compliance.gdprDataResidency] ?? compliance.gdprDataResidency,
       'CONFIGURED',
     ],
   ];
@@ -139,7 +150,11 @@ export function exportComplianceAndQaAuditPdf({
   const now = new Date();
   const dateStamp = now.toISOString().slice(0, 10);
   const reportRef = `AUD-${tenant.tenantId}-${dateStamp.replace(/-/g, '')}`;
-  const safeText = (val: string) => (compliance.redactPiiInTranscripts ? maskPii(val) : val);
+  const knownCallerNames = callSessions.map((s) => s.callerName).filter(Boolean);
+  const safeText = (val: string) =>
+    compliance.redactPiiInTranscripts ? maskPii(val, knownCallerNames) : val;
+  const safeCaller = (name: string) =>
+    compliance.redactPiiInTranscripts ? '[REDACTED NAME]' : name;
 
   let cursorY = drawHeaderBanner(
     doc,
@@ -236,11 +251,47 @@ export function exportComplianceAndQaAuditPdf({
   });
   cursorY = getLastAutoTableY(doc, cursorY) + 9;
 
+  // Section: Jurisdiction-Aware Privacy & Consent Matrix
+  if (cursorY > 225) {
+    doc.addPage();
+    cursorY = 20;
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(...SLATE_900);
+  doc.text(`${analytics ? '3' : '2'}. Jurisdiction-Aware Consent & Grid Code Matrix`, 14, cursorY);
+  cursorY += 4;
+
+  autoTable(doc, {
+    startY: cursorY,
+    head: [['Region', 'Framework', 'Consent Standard', 'Grid Code', 'Languages', 'Active']],
+    body: JURISDICTION_COMPLIANCE_MATRIX.map((row) => [
+      row.region,
+      row.framework,
+      row.consentType,
+      row.gridCode,
+      row.languages,
+      row.residencyKey === compliance.gdprDataResidency ? 'PRIMARY' : 'ENFORCED',
+    ]),
+    theme: 'striped',
+    headStyles: { fillColor: SLATE_900, textColor: 255, fontSize: 7.8 },
+    styles: { fontSize: 7.5, cellPadding: 2.2, textColor: SLATE_900 },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 5) {
+        const val = String(data.cell.raw ?? '');
+        if (val === 'PRIMARY') data.cell.styles.textColor = AMBER_600;
+        else if (val === 'ENFORCED') data.cell.styles.textColor = EMERALD_700;
+      }
+    },
+    margin: { left: 14, right: 14 },
+  });
+  cursorY = getLastAutoTableY(doc, cursorY) + 9;
+
   // Section: Fault Policy Rules
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(...SLATE_900);
-  doc.text(`${analytics ? '3' : '2'}. Active NEC / IEC Fault Policy Matrix`, 14, cursorY);
+  doc.text(`${analytics ? '4' : '3'}. Active NEC / IEC Fault Policy Matrix`, 14, cursorY);
   cursorY += 4;
 
   const faultRows = Object.values(FAULT_CATALOG).map((f) => [
@@ -279,7 +330,7 @@ export function exportComplianceAndQaAuditPdf({
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(...SLATE_900);
-  doc.text(`${analytics ? '4' : '3'}. Call QA Review Summaries`, 14, cursorY);
+  doc.text(`${analytics ? '5' : '4'}. Call QA Review Summaries`, 14, cursorY);
   cursorY += 4;
 
   const summaryRows =
@@ -287,7 +338,7 @@ export function exportComplianceAndQaAuditPdf({
       ? callSessions.map((s) => [
           s.id,
           s.siteId,
-          safeText(s.callerName),
+          safeCaller(s.callerName),
           s.language,
           s.outcome.replace(/_/g, ' '),
           s.qaAudit ? `${s.qaAudit.overallScore}/100` : 'Pending',
@@ -324,7 +375,7 @@ export function exportComplianceAndQaAuditPdf({
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
     doc.setTextColor(...SLATE_900);
-    doc.text(`${analytics ? '5' : '4'}. Detailed Call QA Safety Findings`, 14, cursorY);
+    doc.text(`${analytics ? '6' : '5'}. Detailed Call QA Safety Findings`, 14, cursorY);
     cursorY += 6;
 
     for (const s of auditedSessions) {
@@ -338,7 +389,7 @@ export function exportComplianceAndQaAuditPdf({
       doc.setFontSize(9.5);
       doc.setTextColor(...SLATE_900);
       doc.text(
-        `${s.id} · ${s.siteId} · ${safeText(s.callerName)} (${s.language}) — Score ${qa.overallScore}/100 (${qa.necIecCompliant ? 'Compliant' : 'Needs Review'})`,
+        `${s.id} · ${s.siteId} · ${safeCaller(s.callerName)} (${s.language}) — Score ${qa.overallScore}/100 (${qa.necIecCompliant ? 'Compliant' : 'Needs Review'})`,
         14,
         cursorY
       );
@@ -405,12 +456,14 @@ export function exportSingleCallQaPdf(
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const now = new Date();
   const reportRef = `QA-${session.id}-${now.toISOString().slice(0, 10).replace(/-/g, '')}`;
-  const safeText = (val: string) => (compliance.redactPiiInTranscripts ? maskPii(val) : val);
+  const safeText = (val: string) =>
+    compliance.redactPiiInTranscripts ? maskPii(val, [session.callerName]) : val;
+  const safeCaller = compliance.redactPiiInTranscripts ? '[REDACTED NAME]' : session.callerName;
 
   let cursorY = drawHeaderBanner(
     doc,
     `Call QA & Safety Compliance Review · ${session.id}`,
-    `${session.siteId} · ${safeText(session.callerName)} · ${session.language} · ${session.durationSec}s`,
+    `${session.siteId} · ${safeCaller} · ${session.language} · ${session.durationSec}s`,
     reportRef,
     now.toLocaleString()
   );

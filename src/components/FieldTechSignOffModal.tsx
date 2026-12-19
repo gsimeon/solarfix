@@ -7,14 +7,18 @@ import {
   Mic,
   MicOff,
   ShieldCheck,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { DispatchTicket } from '../shared/solarData';
+import { enqueueSignOff } from '../lib/offlineFieldStore';
 
 interface FieldTechSignOffModalProps {
   ticket: DispatchTicket;
+  isOnline?: boolean;
   onClose: () => void;
   onCompleted: () => void;
+  onQueuedOffline?: (ticketId: string) => void;
 }
 
 interface SpeechRecognitionInstance {
@@ -30,8 +34,10 @@ interface SpeechRecognitionInstance {
 
 export const FieldTechSignOffModal: React.FC<FieldTechSignOffModalProps> = ({
   ticket,
+  isOnline = true,
   onClose,
   onCompleted,
+  onQueuedOffline,
 }) => {
   const [resolutionNotes, setResolutionNotes] = useState(
     ticket.resolutionNotes ?? ''
@@ -112,17 +118,39 @@ export const FieldTechSignOffModal: React.FC<FieldTechSignOffModalProps> = ({
     e.preventDefault();
     setSubmitting(true);
     setError(null);
+    const payload = {
+      resolutionNotes:
+        resolutionNotes.trim() || 'Completed on-site inspection and verified normal operation.',
+      partsUsed: partsUsed.trim() || 'None required',
+      safetyVerified,
+      completionPhotoDataUrl: photoDataUrl || undefined,
+    };
+
+    const queueLocally = async () => {
+      await enqueueSignOff({
+        ticketId: ticket.id,
+        siteId: ticket.siteId,
+        customerName: ticket.customerName,
+        ...payload,
+      });
+      onQueuedOffline?.(ticket.id);
+      onClose();
+    };
+
+    if (!isOnline) {
+      try {
+        await queueLocally();
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     try {
       const res = await fetch(`/api/tickets/${encodeURIComponent(ticket.id)}/complete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          resolutionNotes:
-            resolutionNotes.trim() || 'Completed on-site inspection and verified normal operation.',
-          partsUsed: partsUsed.trim() || 'None required',
-          safetyVerified,
-          completionPhotoDataUrl: photoDataUrl || undefined,
-        }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
@@ -131,6 +159,10 @@ export const FieldTechSignOffModal: React.FC<FieldTechSignOffModalProps> = ({
       onCompleted();
       onClose();
     } catch (err) {
+      if (err instanceof TypeError) {
+        await queueLocally();
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Could not save sign-off.');
     } finally {
       setSubmitting(false);
@@ -165,6 +197,15 @@ export const FieldTechSignOffModal: React.FC<FieldTechSignOffModalProps> = ({
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4 text-xs">
+          {!isOnline && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 flex items-center gap-2">
+              <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                Offline mode active. Your sign-off, voice note, and photo will be queued locally and synced automatically once online.
+              </span>
+            </div>
+          )}
+
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-slate-700">
             <span className="font-semibold text-slate-900">Reported issue: </span>
             {ticket.issueSummary}
@@ -303,7 +344,7 @@ export const FieldTechSignOffModal: React.FC<FieldTechSignOffModalProps> = ({
               ) : (
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
               )}
-              Complete &amp; Close Ticket
+              {isOnline ? 'Complete & Close Ticket' : 'Queue Sign-Off Offline'}
             </button>
           </div>
         </form>

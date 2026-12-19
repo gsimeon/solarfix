@@ -1,24 +1,24 @@
 import React, { useState } from 'react';
 import { Check, Copy, Database, Download, Play, Server, PhoneCall } from 'lucide-react';
 
-const FASTAPI_MAIN_SNIPPET = `from fastapi import FastAPI, WebSocket, Request
+const FASTAPI_MAIN_SNIPPET = `from fastapi import FastAPI, WebSocket, Request, HTTPException
 from fastapi.responses import Response
-from google import genai
-from google.genai import types
-import audioop, base64, json, os
+from xml.sax.saxutils import escape
+from twilio_security import is_twilio_verification_enforced, reconstruct_request_url, sanitize_host_header, verify_twilio_signature
 
 app = FastAPI(title="SolarFix Voice API")
-gemini_client = genai.Client(
-    api_key=os.environ["GEMINI_API_KEY"],
-    http_options={"api_version": "v1beta"},
-)
 
 @app.post("/api/twilio/voice")
 async def twilio_voice_webhook(request: Request) -> Response:
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if is_twilio_verification_enforced():
+        url = reconstruct_request_url(dict(request.headers), request.url.path, request.url.query)
+        if not verify_twilio_signature(url, None, request.headers.get("x-twilio-signature", "")):
+            raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+    raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host", "localhost:8000")
+    safe_host = escape(sanitize_host_header(raw_host), {'"': "&quot;"})
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Connect><Stream url="wss://{host}/twilio/media-stream" /></Connect>
+  <Connect><Stream url="wss://{safe_host}/twilio/media-stream" /></Connect>
 </Response>"""
     return Response(content=twiml, media_type="application/xml")
 
@@ -26,7 +26,7 @@ async def twilio_voice_webhook(request: Request) -> Response:
 async def twilio_media_stream(websocket: WebSocket) -> None:
     await websocket.accept()
     # 8kHz G.711 u-law <-> 16kHz/24kHz PCM bridge into gemini-4-live
-    # Full implementation scaffolded in /backend/main.py & /backend/solar_tools.py`;
+    # Full implementation in /backend/main.py & /backend/twilio_security.py`;
 
 export const TwilioFastApiView: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -38,6 +38,7 @@ export const TwilioFastApiView: React.FC = () => {
     setDownloadingSql(true);
     try {
       const res = await fetch('/api/export/sqlite-schema');
+      if (!res.ok) throw new Error('Failed to export SQLite schema.');
       const sql = await res.text();
       const blob = new Blob([sql], { type: 'application/sql;charset=utf-8' });
       const url = URL.createObjectURL(blob);

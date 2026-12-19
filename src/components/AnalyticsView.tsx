@@ -27,6 +27,7 @@ import {
   HistoricalFaultRatePoint,
 } from '../shared/solarData';
 import { exportComplianceAndQaAuditPdf } from '../lib/auditPdfExport';
+import { ExecutiveBriefingCard } from './ExecutiveBriefingCard';
 
 interface AnalyticsViewProps {
   activeTenant: EpcTenant;
@@ -204,6 +205,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     setDownloadingSql(true);
     try {
       const res = await fetch('/api/export/sqlite-schema');
+      if (!res.ok) throw new Error('Could not export SQLite schema.');
       const sqlText = await res.text();
       const blob = new Blob([sqlText], { type: 'application/sql;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -212,6 +214,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       a.download = 'solarfix_sqlite_schema.sql';
       a.click();
       URL.revokeObjectURL(url);
+    } catch {
+      setPdfNotice('Could not export SQLite schema.');
+      window.setTimeout(() => setPdfNotice(null), 4000);
     } finally {
       setDownloadingSql(false);
     }
@@ -244,6 +249,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <p className="text-xs text-slate-500 mt-0.5">
             {activeTenant.name} · {activeTenant.gridStandard} · Tariff {curr}
             {activeTenant.tariffPerKwh.toFixed(2)}/kWh
+            {activeTenant.tenantId === 'EPC-ALL' ? ' · Indicative FX normalized to USD' : ''}
           </p>
         </div>
 
@@ -278,6 +284,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 30-Second Spoken Executive Morning Briefing */}
+      <ExecutiveBriefingCard activeTenant={activeTenant} />
 
       {/* Top KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

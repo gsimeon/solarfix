@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   HandoffBrief,
+  isRtlLanguage,
   LANGUAGE_LABELS,
   LanguageCode,
   SolarSite,
@@ -34,8 +35,12 @@ const LANG_OPTIONS: Array<{ id: Exclude<LanguageCode, 'auto'>; label: string }> 
   { id: 'en', label: 'English (EN)' },
   { id: 'es', label: 'Español (ES)' },
   { id: 'de', label: 'Deutsch (DE)' },
+  { id: 'fr', label: 'Français (FR)' },
   { id: 'pt', label: 'Português (PT)' },
+  { id: 'pt-br', label: 'Português BR (PT-BR)' },
+  { id: 'ar', label: 'العربية (AR · RTL)' },
   { id: 'hi', label: 'हिन्दी (HI)' },
+  { id: 'ja', label: '日本語 (JA)' },
 ];
 
 export const HumanHandoffView: React.FC<HumanHandoffViewProps> = ({
@@ -533,14 +538,20 @@ export const HumanHandoffView: React.FC<HumanHandoffViewProps> = ({
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs leading-relaxed">
-                  <div className="p-2.5 bg-white border border-slate-200 rounded-md">
-                    <p className="font-mono text-[11px] text-slate-400 mb-1">
+                  <div
+                    className="p-2.5 bg-white border border-slate-200 rounded-md"
+                    dir={isRtlLanguage(cap.sourceLang) ? 'rtl' : 'ltr'}
+                  >
+                    <p className="font-mono text-[11px] text-slate-400 mb-1" dir="ltr">
                       Original ({cap.sourceLang})
                     </p>
                     <p className="text-slate-700">{cap.original}</p>
                   </div>
-                  <div className="p-2.5 bg-slate-900 text-slate-100 rounded-md">
-                    <p className="font-mono text-[11px] text-amber-400 mb-1">
+                  <div
+                    className="p-2.5 bg-slate-900 text-slate-100 rounded-md"
+                    dir={isRtlLanguage(cap.targetLang) ? 'rtl' : 'ltr'}
+                  >
+                    <p className="font-mono text-[11px] text-amber-400 mb-1" dir="ltr">
                       Translated ({cap.targetLang})
                     </p>
                     <p>{cap.translated}</p>
@@ -565,6 +576,7 @@ export const HumanHandoffView: React.FC<HumanHandoffViewProps> = ({
           >
             <input
               type="text"
+              dir={isRtlLanguage(sourceLang) ? 'rtl' : 'ltr'}
               value={translateInput}
               onChange={(e) => setTranslateInput(e.target.value)}
               placeholder={`Type in ${LANGUAGE_LABELS[sourceLang]} to translate instantly into ${LANGUAGE_LABELS[bridge.targetLang]}…`}

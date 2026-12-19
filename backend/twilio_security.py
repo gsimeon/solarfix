@@ -6,7 +6,24 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 from typing import Mapping, Optional
+
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
+
+
+def sanitize_host_header(raw_host: Optional[str], fallback: str = "localhost:8000") -> str:
+    """Validate host header against safe hostname[:port] format and optional allowlist."""
+    candidate = (raw_host or "").split(",", 1)[0].strip().splitlines()[0] if (raw_host or "").strip() else ""
+    if not candidate or not _SAFE_HOST_RE.match(candidate) or ".." in candidate:
+        return fallback
+    allowed_env = os.environ.get("TWILIO_ALLOWED_HOSTS", "").strip()
+    if allowed_env:
+        allowed = {h.strip().lower() for h in allowed_env.split(",") if h.strip()}
+        host_only = candidate.split(":", 1)[0].lower()
+        if candidate.lower() not in allowed and host_only not in allowed:
+            return fallback
+    return candidate
 
 
 def compute_twilio_signature(
@@ -40,13 +57,12 @@ def verify_twilio_signature(
 
 
 def reconstruct_request_url(headers: Mapping[str, str], path: str, query: str = "") -> str:
-    """Reconstruct the externally visible webhook URL using reverse-proxy headers."""
+    """Reconstruct the externally visible webhook URL using validated reverse-proxy headers."""
     lowered = {k.lower(): v for k, v in headers.items()}
-    proto = lowered.get("x-forwarded-proto", "https").split(",", 1)[0].strip() or "https"
-    host = (
-        lowered.get("x-forwarded-host", "").split(",", 1)[0].strip()
-        or lowered.get("host", "localhost:8000").strip()
-    )
+    raw_proto = lowered.get("x-forwarded-proto", "https").split(",", 1)[0].strip().lower()
+    proto = raw_proto if raw_proto in {"http", "https"} else "https"
+    raw_host = lowered.get("x-forwarded-host", "") or lowered.get("host", "")
+    host = sanitize_host_header(raw_host, fallback="localhost:8000")
     normalized_path = path if path.startswith("/") else f"/{path}"
     full = f"{proto}://{host}{normalized_path}"
     if query:

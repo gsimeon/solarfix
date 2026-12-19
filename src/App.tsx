@@ -8,8 +8,10 @@ import {
   Menu,
   MessageSquare,
   PhoneCall,
+  RefreshCw,
   RotateCcw,
   Sun,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -25,6 +27,7 @@ import {
   INITIAL_HANDOFF_BRIEFS,
   INITIAL_OEM_CONNECTORS,
   INITIAL_SOLAR_SITES,
+  INITIAL_VAN_INVENTORY,
   INITIAL_WHATSAPP_MESSAGES,
   OemConnector,
   PredictiveRiskSite,
@@ -33,10 +36,21 @@ import {
   StormPrioritySite,
   SwitchboardCaller,
   ToolExecutionLog,
+  VanInventoryItem,
   WhatsAppMessage,
   WorkspaceRole,
 } from './shared/solarData';
 import { useGeminiLiveVoice } from './hooks/useGeminiLiveVoice';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  cacheFieldSnapshot,
+  clearOfflineFieldCaches,
+  flushQueuedSignOffs,
+  getQueuedSignOffs,
+  loadCachedFieldSnapshot,
+  QueuedSignOff,
+} from './lib/offlineFieldStore';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { LiveCallDesk } from './components/LiveCallDesk';
 import { HumanHandoffView } from './components/HumanHandoffView';
 import { AnalyticsView } from './components/AnalyticsView';
@@ -121,8 +135,17 @@ export default function App() {
   const [stormPriorityQueue, setStormPriorityQueue] = useState<StormPrioritySite[]>([]);
   const [predictiveRisks, setPredictiveRisks] = useState<PredictiveRiskSite[]>([]);
   const [switchboardQueue, setSwitchboardQueue] = useState<SwitchboardCaller[]>([]);
+  const [vanInventory, setVanInventory] = useState<VanInventoryItem[]>(INITIAL_VAN_INVENTORY);
   const [geminiConfigured, setGeminiConfigured] = useState(true);
   const [resetting, setResetting] = useState(false);
+  const [queuedSignOffs, setQueuedSignOffs] = useState<QueuedSignOff[]>([]);
+  const [syncingQueue, setSyncingQueue] = useState(false);
+  const { isOnline, simulatedOffline, setSimulatedOffline } = useOnlineStatus();
+
+  const refreshOfflineQueue = useCallback(async () => {
+    const items = await getQueuedSignOffs();
+    setQueuedSignOffs(items);
+  }, []);
 
   const handleRoleChange = (nextRole: WorkspaceRole) => {
     setActiveRole(nextRole);
@@ -156,6 +179,7 @@ export default function App() {
       stormPriorityQueue?: StormPrioritySite[];
       predictiveRisks?: PredictiveRiskSite[];
       switchboardQueue?: SwitchboardCaller[];
+      vanInventory?: VanInventoryItem[];
       geminiConfigured?: boolean;
     }) => {
       if (data.sites) setSites(data.sites);
@@ -171,6 +195,10 @@ export default function App() {
       if (data.stormPriorityQueue) setStormPriorityQueue(data.stormPriorityQueue);
       if (data.predictiveRisks) setPredictiveRisks(data.predictiveRisks);
       if (data.switchboardQueue) setSwitchboardQueue(data.switchboardQueue);
+      if (data.vanInventory) setVanInventory(data.vanInventory);
+      if (data.sites && data.tickets) {
+        void cacheFieldSnapshot(data.sites, data.tickets);
+      }
       if (typeof data.geminiConfigured === 'boolean') {
         setGeminiConfigured(data.geminiConfigured);
       }
@@ -179,6 +207,14 @@ export default function App() {
   );
 
   const fetchState = useCallback(async () => {
+    if (!isOnline) {
+      const cached = await loadCachedFieldSnapshot();
+      if (cached) {
+        setSites(cached.sites);
+        setTickets(cached.tickets);
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/state');
       if (res.ok) {
@@ -186,9 +222,37 @@ export default function App() {
         applyServerState(data);
       }
     } catch {
-      // Fallback already populated
+      const cached = await loadCachedFieldSnapshot();
+      if (cached) {
+        setSites(cached.sites);
+        setTickets(cached.tickets);
+      }
     }
-  }, [applyServerState]);
+  }, [applyServerState, isOnline]);
+
+  const handleSyncOfflineQueue = useCallback(async () => {
+    if (!isOnline || syncingQueue) return;
+    setSyncingQueue(true);
+    try {
+      const result = await flushQueuedSignOffs();
+      setQueuedSignOffs(result.remaining);
+      if (result.synced > 0) {
+        await fetchState();
+      }
+    } finally {
+      setSyncingQueue(false);
+    }
+  }, [fetchState, isOnline, syncingQueue]);
+
+  useEffect(() => {
+    void refreshOfflineQueue();
+  }, [refreshOfflineQueue]);
+
+  useEffect(() => {
+    if (isOnline && queuedSignOffs.length > 0 && !syncingQueue) {
+      void handleSyncOfflineQueue();
+    }
+  }, [handleSyncOfflineQueue, isOnline, queuedSignOffs.length, syncingQueue]);
 
   useEffect(() => {
     void fetchState();
@@ -215,6 +279,8 @@ export default function App() {
   const handleResetDemo = async () => {
     setResetting(true);
     try {
+      await clearOfflineFieldCaches();
+      setQueuedSignOffs([]);
       const res = await fetch('/api/reset-demo', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
@@ -405,7 +471,8 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
             <button
               type="button"
               disabled={resetting}
@@ -478,8 +545,16 @@ export default function App() {
               stormSurge={stormSurge}
               stormPriorityQueue={stormPriorityQueue}
               predictiveRisks={predictiveRisks}
+              vanInventory={vanInventory}
               activeTenant={activeTenant}
               activeRole={activeRole}
+              isOnline={isOnline}
+              simulatedOffline={simulatedOffline}
+              onToggleSimulatedOffline={() => setSimulatedOffline((prev) => !prev)}
+              queuedSignOffs={queuedSignOffs}
+              syncingQueue={syncingQueue}
+              onRefreshOfflineQueue={refreshOfflineQueue}
+              onSyncOfflineQueue={handleSyncOfflineQueue}
               onRefreshState={fetchState}
             />
           )}
@@ -489,6 +564,46 @@ export default function App() {
           {activeTab === 'blueprint' && <StartupBlueprintView />}
         </main>
       </div>
+
+      {(!isOnline || queuedSignOffs.length > 0) && (
+        <div
+          className={`fixed bottom-4 left-4 z-40 flex items-center gap-2.5 rounded-lg px-3.5 py-2 text-xs font-semibold shadow-lg ${
+            !isOnline ? 'bg-amber-600 text-white' : 'bg-slate-900 text-white'
+          }`}
+        >
+          {!isOnline ? (
+            <>
+              <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Offline Mode — Cached tickets active
+                {queuedSignOffs.length > 0 ? ` · ${queuedSignOffs.length} queued` : ''}
+              </span>
+            </>
+          ) : (
+            <>
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-amber-400 shrink-0 ${
+                  syncingQueue ? 'animate-spin' : ''
+                }`}
+              />
+              <span>
+                {syncingQueue
+                  ? 'Syncing queued sign-offs…'
+                  : `${queuedSignOffs.length} sign-off${queuedSignOffs.length === 1 ? '' : 's'} ready to sync`}
+              </span>
+              {!syncingQueue && (
+                <button
+                  type="button"
+                  onClick={() => void handleSyncOfflineQueue()}
+                  className="underline text-amber-300 hover:text-amber-200 ml-1"
+                >
+                  Sync
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

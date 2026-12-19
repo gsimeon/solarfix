@@ -19,15 +19,19 @@ import {
   Volume2,
   Wrench,
 } from 'lucide-react';
+import { AnnotatedPhotoCard } from './AnnotatedPhotoCard';
 import { CallRecordingPlayer } from './CallRecordingPlayer';
 import { MultiCallerSwitchboard } from './MultiCallerSwitchboard';
 import { WarrantyClaimReportModal } from './WarrantyClaimReportModal';
 import { exportComplianceAndQaAuditPdf } from '../lib/auditPdfExport';
 import {
+  AnnotatedPhotoDiagnostic,
   CallSessionRecord,
   ComplianceSettings,
   EpcTenant,
+  isRtlLanguage,
   LanguageCode,
+  PhotoHotspot,
   QUICK_SCENARIOS,
   SAMPLE_FAULT_IMAGE_PATH,
   SolarSite,
@@ -85,8 +89,12 @@ const LANGUAGE_OPTIONS: Array<{ id: LanguageCode; label: string }> = [
   { id: 'en', label: 'English (EN)' },
   { id: 'es', label: 'Español (ES)' },
   { id: 'de', label: 'Deutsch (DE)' },
+  { id: 'fr', label: 'Français (FR)' },
   { id: 'pt', label: 'Português (PT)' },
+  { id: 'pt-br', label: 'Português BR (PT-BR)' },
+  { id: 'ar', label: 'العربية (AR · RTL)' },
   { id: 'hi', label: 'हिन्दी (HI)' },
+  { id: 'ja', label: '日本語 (JA)' },
 ];
 
 function formatDuration(sec: number): string {
@@ -128,6 +136,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
   const [outcomeFilter, setOutcomeFilter] = useState<string>('all');
   const [langFilter, setLangFilter] = useState<string>('all');
   const [warrantyModalSession, setWarrantyModalSession] = useState<CallSessionRecord | null>(null);
+  const [annotatedDiagnostic, setAnnotatedDiagnostic] = useState<AnnotatedPhotoDiagnostic | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeSite = sites.find((s) => s.siteId === selectedSiteId) ?? sites[0];
@@ -395,8 +404,22 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
       const data = (await res.json()) as {
         reply?: string;
         executedTools?: ToolExecutionLog[];
+        hotspots?: PhotoHotspot[];
+        annotationSource?: 'gemini_vision' | 'diagnostic_overlay';
+        faultCode?: string | null;
         error?: string;
       };
+
+      if (data.hotspots && data.hotspots.length > 0) {
+        setAnnotatedDiagnostic({
+          imageUrl: opts.previewUrl || SAMPLE_FAULT_IMAGE_PATH,
+          siteId: activeSite.siteId,
+          faultCode: data.faultCode ?? activeSite.activeFaultCode,
+          summary: data.reply || 'Inverter photo analyzed with safety hotspot overlays.',
+          hotspots: data.hotspots,
+          source: data.annotationSource || 'diagnostic_overlay',
+        });
+      }
 
       const additions: TranscriptTurn[] = [];
       for (const t of data.executedTools ?? []) {
@@ -526,6 +549,11 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                   </option>
                 ))}
               </select>
+              {isRtlLanguage(voiceState.language) && (
+                <span className="text-[11px] font-mono font-semibold text-amber-700 px-2">
+                  RTL Mode
+                </span>
+              )}
 
               <select
                 aria-label="Agent Voice Persona"
@@ -967,6 +995,13 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
           </div>
         </div>
       </div>
+
+      {annotatedDiagnostic && (
+        <AnnotatedPhotoCard
+          diagnostic={annotatedDiagnostic}
+          onDismiss={() => setAnnotatedDiagnostic(null)}
+        />
+      )}
 
       {/* Multi-Caller Switchboard Queue Simulation */}
       <MultiCallerSwitchboard

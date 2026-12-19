@@ -94,6 +94,8 @@ DISPATCH_TICKETS: List[Dict[str, Any]] = []
 
 def lookup_site_telemetry(query: str) -> Dict[str, Any]:
     norm = query.strip().lower()
+    if not norm:
+        return {"found": False, "available_ids": list(SOLAR_SITES.keys())}
     for site in SOLAR_SITES.values():
         if (
             site["site_id"].lower() == norm

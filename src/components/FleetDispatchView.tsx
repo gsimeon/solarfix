@@ -12,6 +12,8 @@ import {
   RefreshCw,
   Search,
   Shield,
+  Wifi,
+  WifiOff,
   Wrench,
   X,
 } from 'lucide-react';
@@ -19,18 +21,25 @@ import {
   AnalyticsSnapshot,
   CallSessionRecord,
   ComplianceSettings,
+  DATA_RESIDENCY_LABELS,
+  DataResidencyRegion,
   DispatchTicket,
   EpcTenant,
   FAULT_CATALOG,
+  JURISDICTION_COMPLIANCE_MATRIX,
   OemConnector,
   PredictiveRiskSite,
   SolarSite,
   StormOutageState,
   StormPrioritySite,
+  VanInventoryItem,
   WorkspaceRole,
 } from '../shared/solarData';
 import { exportComplianceAndQaAuditPdf } from '../lib/auditPdfExport';
+import { QueuedSignOff } from '../lib/offlineFieldStore';
 import { FieldTechSignOffModal } from './FieldTechSignOffModal';
+import { GlobalFleetMap } from './GlobalFleetMap';
+import { VanInventoryAndImportPanel } from './VanInventoryAndImportPanel';
 import { WarrantyClaimReportModal } from './WarrantyClaimReportModal';
 
 interface FleetDispatchViewProps {
@@ -43,8 +52,16 @@ interface FleetDispatchViewProps {
   stormSurge: StormOutageState;
   stormPriorityQueue: StormPrioritySite[];
   predictiveRisks: PredictiveRiskSite[];
+  vanInventory: VanInventoryItem[];
   activeTenant: EpcTenant;
   activeRole: WorkspaceRole;
+  isOnline: boolean;
+  simulatedOffline: boolean;
+  onToggleSimulatedOffline: () => void;
+  queuedSignOffs: QueuedSignOff[];
+  syncingQueue: boolean;
+  onRefreshOfflineQueue: () => void;
+  onSyncOfflineQueue: () => void;
   onRefreshState: () => void;
 }
 
@@ -58,8 +75,16 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
   stormSurge,
   stormPriorityQueue,
   predictiveRisks,
+  vanInventory,
   activeTenant,
   activeRole,
+  isOnline,
+  simulatedOffline,
+  onToggleSimulatedOffline,
+  queuedSignOffs,
+  syncingQueue,
+  onRefreshOfflineQueue,
+  onSyncOfflineQueue,
   onRefreshState,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -271,27 +296,73 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {activeRole === 'field_tech' && (
+      {(activeRole === 'field_tech' || !isOnline || queuedSignOffs.length > 0) && (
         <div className="bg-slate-900 text-white rounded-xl px-6 py-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-sm font-bold">
-              Field Technician Workspace · {openFieldTickets.length} open work order
-              {openFieldTickets.length === 1 ? '' : 's'}
+          <div className="min-w-0">
+            <p className="text-sm font-bold flex flex-wrap items-center gap-2">
+              <span>
+                Field Technician Workspace · {openFieldTickets.length} open work order
+                {openFieldTickets.length === 1 ? '' : 's'}
+              </span>
+              {!isOnline && (
+                <span className="font-mono text-xs text-amber-400">
+                  · Offline Cache Active
+                </span>
+              )}
+              {queuedSignOffs.length > 0 && (
+                <span className="font-mono text-xs text-amber-300">
+                  · {queuedSignOffs.length} sign-off{queuedSignOffs.length === 1 ? '' : 's'} queued
+                </span>
+              )}
             </p>
             <p className="text-xs text-slate-300 mt-0.5">
-              Click <span className="font-semibold text-amber-400">Sign Off</span> on any scheduled ticket below to record voice notes, parts used, after-repair photo, and NEC/IEC safety verification.
+              Sign-offs, voice notes, and repair photos save offline in IndexedDB and sync automatically once back in signal range.
             </p>
           </div>
-          {openFieldTickets[0] && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setSignOffTicket(openFieldTickets[0])}
-              className="h-9 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              onClick={onToggleSimulatedOffline}
+              className={`h-9 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                simulatedOffline
+                  ? 'bg-amber-600 border-amber-500 text-white hover:bg-amber-700'
+                  : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+              }`}
             >
-              <ClipboardCheck className="w-3.5 h-3.5" />
-              Sign Off {openFieldTickets[0].id}
+              {simulatedOffline ? (
+                <>
+                  <Wifi className="w-3.5 h-3.5" />
+                  Reconnect Online
+                </>
+              ) : (
+                <>
+                  <WifiOff className="w-3.5 h-3.5" />
+                  Simulate Offline
+                </>
+              )}
             </button>
-          )}
+            {queuedSignOffs.length > 0 && isOnline && (
+              <button
+                type="button"
+                disabled={syncingQueue}
+                onClick={onSyncOfflineQueue}
+                className="h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingQueue ? 'animate-spin' : ''}`} />
+                {syncingQueue ? 'Syncing…' : `Sync ${queuedSignOffs.length} Now`}
+              </button>
+            )}
+            {openFieldTickets[0] && (
+              <button
+                type="button"
+                onClick={() => setSignOffTicket(openFieldTickets[0])}
+                className="h-9 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <ClipboardCheck className="w-3.5 h-3.5" />
+                Sign Off {openFieldTickets[0].id}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -327,6 +398,17 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
           <p className="text-xs text-slate-500 mt-1">SLA target: {activeTenant.slaTargetMinutes} min</p>
         </div>
       </div>
+
+      {/* Interactive Global Fleet Map & Outage Heatmap */}
+      <GlobalFleetMap
+        sites={tenantSites}
+        stormSurge={stormSurge}
+        stormPriorityQueue={scopedStormQueue}
+        predictiveRisks={scopedRisks}
+        tickets={tenantTickets}
+        onOpenWarranty={(siteId) => setWarrantySiteId(siteId)}
+        onSignOffTicket={(ticket) => setSignOffTicket(ticket)}
+      />
 
       {/* Live Storm-Surge Outage Queue & Triage Prioritization */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -814,6 +896,12 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
         </div>
       </div>
 
+      {/* Dispatch Van Parts Inventory & Bulk OEM CSV Import */}
+      <VanInventoryAndImportPanel
+        vanInventory={vanInventory}
+        onRefreshState={onRefreshState}
+      />
+
       {/* OEM Connectors & Global Compliance Governance */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -946,9 +1034,11 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
                 }
                 className="h-8 px-2.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
               >
-                <option value="eu-central">eu-central (Frankfurt · GDPR)</option>
-                <option value="us-west">us-west (Oregon · CCPA)</option>
-                <option value="apac-south">apac-south (Mumbai / Sydney)</option>
+                {(Object.keys(DATA_RESIDENCY_LABELS) as DataResidencyRegion[]).map((key) => (
+                  <option key={key} value={key}>
+                    {DATA_RESIDENCY_LABELS[key]}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -965,6 +1055,77 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      </div>
+
+      {/* Jurisdiction-Aware Consent & Grid Code Matrix */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">
+              Jurisdiction-Aware Privacy &amp; Consent Matrix
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Synced automatically into downloadable Compliance &amp; Call QA Audit PDFs. Click any region to set primary data residency.
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-500">
+            6 global frameworks
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                <th className="py-2.5 px-6">Region</th>
+                <th className="py-2.5 px-4">Privacy Framework</th>
+                <th className="py-2.5 px-4">Consent Mode</th>
+                <th className="py-2.5 px-4">Grid Code &amp; Languages</th>
+                <th className="py-2.5 px-6 text-right">Residency</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {JURISDICTION_COMPLIANCE_MATRIX.map((rule) => {
+                const isPrimary = compliance.gdprDataResidency === rule.residencyKey;
+                return (
+                  <tr
+                    key={rule.id}
+                    className={`hover:bg-slate-50/70 ${isPrimary ? 'bg-amber-50/40' : ''}`}
+                  >
+                    <td className="py-3 px-6 font-semibold text-slate-900 whitespace-nowrap">
+                      {rule.region}
+                    </td>
+                    <td className="py-3 px-4 text-slate-700">
+                      <div className="font-medium text-slate-900">{rule.framework}</div>
+                      <div className="text-slate-500 mt-0.5">{rule.recordingRule}</div>
+                    </td>
+                    <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                      {rule.consentType}
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <div className="font-mono text-slate-800">{rule.gridCode}</div>
+                      <div className="text-slate-500 font-mono mt-0.5">{rule.languages}</div>
+                    </td>
+                    <td className="py-3 px-6 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCompliancePatch({ gdprDataResidency: rule.residencyKey })
+                        }
+                        className={`h-7 px-2.5 rounded-md text-xs font-medium transition-colors ${
+                          isPrimary
+                            ? 'bg-slate-900 text-amber-400'
+                            : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {isPrimary ? 'Primary' : 'Set Primary'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -1065,8 +1226,12 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
       {signOffTicket && (
         <FieldTechSignOffModal
           ticket={signOffTicket}
+          isOnline={isOnline}
           onClose={() => setSignOffTicket(null)}
           onCompleted={onRefreshState}
+          onQueuedOffline={() => {
+            void onRefreshOfflineQueue();
+          }}
         />
       )}
     </div>

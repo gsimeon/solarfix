@@ -50,9 +50,10 @@ def _ensure_optional_stubs() -> None:
                     self.detail = detail
 
             class FastAPI:
-                def __init__(self, title: str = "", version: str = ""):
+                def __init__(self, title: str = "", version: str = "", lifespan=None):
                     self.title = title
                     self.version = version
+                    self.lifespan = lifespan
                     self.routes = {}
 
                 def _register(self, method: str, path: str):
@@ -413,8 +414,9 @@ class TestFastApiRoutesAndTwilioWebhooks(BackendStateTestCase):
         self.assertTrue(outbound_ok["ok"])
         self.assertEqual(outbound_ok["status"], "proactive_call_dispatched")
 
-        outbound_miss = asyncio.run(main.trigger_proactive_outbound({"site_id": "SF-9999"}))
-        self.assertFalse(outbound_miss["ok"])
+        with self.assertRaises(HTTPException) as outbound_miss:
+            asyncio.run(main.trigger_proactive_outbound({"site_id": "SF-9999"}))
+        self.assertEqual(outbound_miss.exception.status_code, 404)
 
     def test_twilio_voice_webhook_twiml_and_escaping(self):
         req = _FakeRequest(

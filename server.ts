@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -31,15 +32,18 @@ import {
   INITIAL_HANDOFF_BRIEFS,
   INITIAL_OEM_CONNECTORS,
   INITIAL_SOLAR_SITES,
+  INITIAL_VAN_INVENTORY,
   INITIAL_WHATSAPP_MESSAGES,
   LanguageCode,
   OemConnector,
+  PhotoHotspot,
   PredictiveRiskSite,
   SolarSite,
   StormOutageState,
   StormPrioritySite,
   SwitchboardCaller,
   ToolExecutionLog,
+  VanInventoryItem,
   WhatsAppMessage,
 } from './src/shared/solarData.ts';
 
@@ -93,6 +97,7 @@ interface PersistedState {
   compliance: ComplianceSettings;
   stormSurge: StormOutageState;
   switchboardQueue: SwitchboardCaller[];
+  vanInventory: VanInventoryItem[];
 }
 
 const DEFAULT_STORM_SURGE: StormOutageState = {
@@ -115,6 +120,7 @@ function defaultState(): PersistedState {
     compliance: structuredClone(INITIAL_COMPLIANCE_SETTINGS),
     stormSurge: { ...DEFAULT_STORM_SURGE },
     switchboardQueue: [],
+    vanInventory: structuredClone(INITIAL_VAN_INVENTORY),
   };
 }
 
@@ -123,8 +129,24 @@ function loadStateFromDisk(): PersistedState {
     if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as Partial<PersistedState>;
       const base = defaultState();
+      const mergedSites = (parsed.sites ?? base.sites).map((site) => {
+        const seed = INITIAL_SOLAR_SITES.find((s) => s.siteId === site.siteId);
+        return seed
+          ? {
+              ...site,
+              city: site.city ?? seed.city,
+              lat: site.lat ?? seed.lat,
+              lng: site.lng ?? seed.lng,
+            }
+          : site;
+      });
+      for (const seed of INITIAL_SOLAR_SITES) {
+        if (!mergedSites.some((s) => s.siteId === seed.siteId)) {
+          mergedSites.push(structuredClone(seed));
+        }
+      }
       return {
-        sites: parsed.sites ?? base.sites,
+        sites: mergedSites,
         tickets: parsed.tickets ?? base.tickets,
         toolLogs: parsed.toolLogs ?? base.toolLogs,
         callSessions: parsed.callSessions ?? base.callSessions,
@@ -134,6 +156,7 @@ function loadStateFromDisk(): PersistedState {
         compliance: parsed.compliance ?? base.compliance,
         stormSurge: parsed.stormSurge ?? base.stormSurge,
         switchboardQueue: parsed.switchboardQueue ?? base.switchboardQueue,
+        vanInventory: parsed.vanInventory ?? base.vanInventory,
       };
     }
   } catch {
@@ -149,7 +172,9 @@ function persistState() {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+    const tmpFile = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, STATE_FILE);
   } catch {
     // Non-fatal in read-only sandboxes
   }
@@ -189,7 +214,28 @@ function computeAnalytics(tenantId?: string): AnalyticsSnapshot {
   const activeFaultCount = scopedSites.filter((s) => s.activeFaultCode !== null).length;
   const liveFaultRatePct =
     scopedSites.length > 0 ? Number(((activeFaultCount / scopedSites.length) * 10).toFixed(1)) : 2.1;
-  const tariff = tenantObj.tariffPerKwh || 0.24;
+  const FX_TO_USD: Record<string, number> = {
+    $: 1,
+    '€': 1.08,
+    'AED ': 0.272,
+    '₹': 0.012,
+  };
+  const tariff =
+    !tenantId || tenantId === 'EPC-ALL'
+      ? (() => {
+          const totalKw = Math.max(
+            1,
+            scopedSites.reduce((sum, s) => sum + (s.systemSizeKw || 8), 0)
+          );
+          const weightedUsd = scopedSites.reduce((sum, s) => {
+            const siteTenant = EPC_TENANTS.find((t) => t.tenantId === s.tenantId);
+            const fx = siteTenant ? FX_TO_USD[siteTenant.currencySymbol] ?? 1 : 1;
+            const usdTariff = (siteTenant?.tariffPerKwh ?? tenantObj.tariffPerKwh ?? 0.24) * fx;
+            return sum + usdTariff * (s.systemSizeKw || 8);
+          }, 0);
+          return weightedUsd / totalKw;
+        })()
+      : tenantObj.tariffPerKwh || 0.24;
 
   const scale = tenantId && tenantId !== 'EPC-ALL' ? 0.35 : 1;
   const seedDays = [
@@ -421,7 +467,8 @@ function computePredictiveRiskScores(
   return sites
     .map((site) => {
       const tenant = EPC_TENANTS.find((t) => t.tenantId === site.tenantId) ?? EPC_TENANTS[0];
-      const nominalV = tenant.nominalVoltageV || 240;
+      const gridNominalMatch = site.gridStandard?.match(/\b(100|110|120|200|208|220|230|240|277)\s*V\b/i);
+      const nominalV = gridNominalMatch ? Number(gridNominalMatch[1]) : tenant.nominalVoltageV || 240;
       const vDrift = Math.abs(site.gridVoltageV - nominalV);
       const dcImbalance = Math.abs(site.dcString1V - site.dcString2V);
       const siteTicketCount = tickets.filter((t) => t.siteId === site.siteId).length;
@@ -451,7 +498,7 @@ function computePredictiveRiskScores(
 
       if (vDrift >= 14) {
         score += 18;
-        factors.push(`Grid voltage excursion (+/${vDrift.toFixed(1)}V vs ${nominalV}V nominal)`);
+        factors.push(`Grid voltage excursion (±${vDrift.toFixed(1)}V vs ${nominalV}V nominal)`);
         if (!predictedFaultCode) predictedFaultCode = 'E-031';
       } else if (vDrift >= 6) {
         score += 8;
@@ -549,6 +596,7 @@ function getOperationalState() {
     handoffs: state.handoffs.slice(0, 15),
     whatsappMessages: state.whatsappMessages.slice(0, 40),
     switchboardQueue: state.switchboardQueue.slice(0, 20),
+    vanInventory: state.vanInventory,
     tenants: EPC_TENANTS,
     analytics: computeAnalytics('EPC-ALL'),
     stormPriorityQueue: computeStormPriorityQueue(state.sites),
@@ -580,7 +628,7 @@ function sqlVal(value: unknown): string {
   if (value === null || value === undefined) return 'NULL';
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '0';
   if (typeof value === 'boolean') return value ? '1' : '0';
-  return `'${String(value).replace(/'/g, "''")}'`;
+  return `'${String(value).replace(/\0/g, '').replace(/'/g, "''")}'`;
 }
 
 function buildSqliteExportSql(): string {
@@ -659,12 +707,16 @@ function buildSqliteExportSql(): string {
 function buildSystemInstruction(language: LanguageCode, tenantId: string): string {
   const tenant = EPC_TENANTS.find((t) => t.tenantId === tenantId) ?? EPC_TENANTS[0];
   const langMap: Record<LanguageCode, string> = {
-    auto: 'Automatically match and respond in whatever language the caller speaks (English, Spanish, German, Portuguese, Hindi, etc.).',
+    auto: 'Automatically match and respond in whatever language the caller speaks (English, Spanish, German, French, Portuguese, Brazilian Portuguese, Arabic, Hindi, Japanese, etc.).',
     en: 'Respond in crisp, natural English.',
     es: 'Responde en español claro y profesional.',
     de: 'Antworte auf klarem, professionellem Deutsch.',
+    fr: 'Répondez en français clair, calme et professionnel.',
     pt: 'Responda em português claro e profissional.',
+    'pt-br': 'Responda em português do Brasil claro, acolhedor e técnico (considerando normas ANEEL REN 1000).',
+    ar: 'أجب باللغة العربية الفصحى الواضحة والمهنية (مع مراعاة معايير السلامة الكهربائية).',
     hi: 'स्पष्ट और स्वाभाविक हिंदी में उत्तर दें।',
+    ja: '丁寧で分かりやすい日本語で回答してください（系統連系規定に準拠）。',
   };
 
   const consentRule = state.compliance.announceRecordingConsent
@@ -791,12 +843,13 @@ function executeSolarTool(
 
   const findSite = (q: string): SolarSite | undefined => {
     const norm = q.trim().toLowerCase();
+    if (!norm) return undefined;
+    const digits = norm.replace(/\D/g, '');
     return state.sites.find(
       (s) =>
         s.siteId.toLowerCase() === norm ||
         s.customerName.toLowerCase().includes(norm) ||
-        (s.phone.replace(/\D/g, '').includes(norm.replace(/\D/g, '')) &&
-          norm.replace(/\D/g, '').length >= 4)
+        (digits.length >= 4 && s.phone.replace(/\D/g, '').includes(digits))
     );
   };
 
@@ -1118,22 +1171,33 @@ function extractWavPeaks(wavBuffer: Buffer, bins = 72): { peaks: number[]; durat
   let dataOffset = 44;
   let dataSize = Math.max(0, wavBuffer.length - 44);
 
-  // Parse RIFF chunks cleanly so extra metadata chunks never skew peaks
+  // Parse RIFF chunks cleanly so extra metadata or malformed chunks never hang or skew peaks
   let offset = 12;
-  while (offset + 8 <= wavBuffer.length) {
+  let chunksVisited = 0;
+  while (offset + 8 <= wavBuffer.length && chunksVisited < 64) {
+    chunksVisited += 1;
     const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
     const chunkSize = wavBuffer.readUInt32LE(offset + 4);
     const bodyStart = offset + 8;
-    if (chunkId === 'fmt ' && bodyStart + 16 <= wavBuffer.length) {
-      numChannels = wavBuffer.readUInt16LE(bodyStart + 2) || 1;
-      sampleRate = wavBuffer.readUInt32LE(bodyStart + 4) || 24000;
+    if (bodyStart + chunkSize > wavBuffer.length) {
+      if (chunkId === 'data') {
+        dataOffset = bodyStart;
+        dataSize = Math.max(0, wavBuffer.length - bodyStart);
+      }
+      break;
+    }
+    if (chunkId === 'fmt ' && chunkSize >= 16) {
+      numChannels = Math.max(1, Math.min(8, wavBuffer.readUInt16LE(bodyStart + 2) || 1));
+      sampleRate = Math.max(4000, Math.min(192000, wavBuffer.readUInt32LE(bodyStart + 4) || 24000));
       bitsPerSample = wavBuffer.readUInt16LE(bodyStart + 14) || 16;
     } else if (chunkId === 'data') {
       dataOffset = bodyStart;
       dataSize = Math.min(chunkSize, Math.max(0, wavBuffer.length - bodyStart));
       break;
     }
-    offset = bodyStart + chunkSize + (chunkSize % 2);
+    const nextOffset = bodyStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
   }
 
   const bytesPerSample = Math.max(1, bitsPerSample / 8);
@@ -1323,16 +1387,170 @@ function buildReplayDialogue(
   ];
 }
 
+const SAFE_HOST_REGEX = /^[A-Za-z0-9.-]+(?::\d{1,5})?$/;
+const ALLOWED_IMAGE_MIME_REGEX = /^data:image\/(png|jpeg|jpg|webp);base64,/i;
+const MAX_IMAGE_BASE64_LEN = 8_000_000; // ~6 MB decoded
+
+function escapeXml(raw: string): string {
+  return String(raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function sanitizeHostHeader(raw: string | string[] | undefined, fallback = 'localhost:3000'): string {
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  const candidate = (first || '').split(',')[0].trim().split(/\r?\n/)[0];
+  if (!candidate || !SAFE_HOST_REGEX.test(candidate) || candidate.includes('..')) {
+    return fallback;
+  }
+  const allowedEnv = (process.env.TWILIO_ALLOWED_HOSTS || '').trim();
+  if (allowedEnv) {
+    const allowed = new Set(allowedEnv.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean));
+    const hostOnly = candidate.split(':')[0].toLowerCase();
+    if (!allowed.has(candidate.toLowerCase()) && !allowed.has(hostOnly)) {
+      return fallback;
+    }
+  }
+  return candidate;
+}
+
+function isTwilioVerificationEnforced(): boolean {
+  const flag = (process.env.TWILIO_VERIFY_SIGNATURE || '').trim().toLowerCase();
+  if (flag === '1' || flag === 'true' || flag === 'yes') return true;
+  return Boolean((process.env.TWILIO_AUTH_TOKEN || '').trim());
+}
+
+function verifyTwilioRequestSignature(req: express.Request): boolean {
+  if (!isTwilioVerificationEnforced()) return true;
+  const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  const signature = String(req.headers['x-twilio-signature'] || '').trim();
+  if (!token || !signature) return false;
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+  const host = sanitizeHostHeader(req.headers['x-forwarded-host'] || req.headers.host);
+  const fullUrl = `${proto}://${host}${req.originalUrl || req.path}`;
+  let payload = fullUrl;
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  for (const key of Object.keys(body).sort()) {
+    payload += `${key}${String(body[key] ?? '')}`;
+  }
+  const expected = crypto.createHmac('sha1', token).update(payload, 'utf8').digest('base64');
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length) return false;
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function neutralizeCsvFormula(val: string): string {
+  return /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+}
+
+function parseValidatedImageBase64(
+  input: string | undefined,
+  defaultMime = 'image/jpeg'
+): { data: string; mimeType: string } | { error: string } {
+  if (!input || typeof input !== 'string') return { error: 'No image data provided.' };
+  const trimmed = input.trim();
+  if (trimmed.length > MAX_IMAGE_BASE64_LEN) {
+    return { error: 'Image exceeds 6 MB limit.' };
+  }
+  let mimeType = defaultMime;
+  let data = trimmed;
+  if (trimmed.startsWith('data:')) {
+    const match = trimmed.match(ALLOWED_IMAGE_MIME_REGEX);
+    if (!match) {
+      return { error: 'Image must be PNG, JPEG, or WebP.' };
+    }
+    const subtype = match[1].toLowerCase() === 'jpg' ? 'jpeg' : match[1].toLowerCase();
+    mimeType = `image/${subtype}`;
+    data = trimmed.slice(match[0].length);
+  }
+  if (!data || !/^[A-Za-z0-9+/=\s]+$/.test(data)) {
+    return { error: 'Invalid base64 image data.' };
+  }
+  return { data: data.replace(/\s+/g, ''), mimeType };
+}
+
+function safeErrorMessage(error: unknown, fallback: string): string {
+  console.error(`[SolarFix] ${fallback}:`, error);
+  return fallback;
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
-  app.use(express.urlencoded({ extended: true }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+  const largeJsonParser = express.json({ limit: '25mb' });
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  const largeJsonPaths = new Set(['/api/whatsapp/simulate', '/api/ai/vision-inspect']);
+  app.use((req, res, next) => {
+    if (largeJsonPaths.has(req.path) || /^\/api\/recordings\/[^/]+$/.test(req.path)) {
+      largeJsonParser(req, res, next);
+    } else {
+      defaultJsonParser(req, res, next);
+    }
+  });
+  app.use(express.urlencoded({ extended: true, limit: '256kb' }));
+
+  const configuredApiKey = (process.env.SOLARFIX_API_KEY || '').trim();
+  if (process.env.NODE_ENV === 'production') {
+    if (!configuredApiKey) {
+      console.warn('[SolarFix] SOLARFIX_API_KEY is unset; /api/* endpoints are unauthenticated.');
+    }
+    if (!(process.env.TWILIO_AUTH_TOKEN || '').trim()) {
+      console.warn('[SolarFix] TWILIO_AUTH_TOKEN is unset; Twilio webhook HMAC checks are skipped.');
+    }
+  }
+  const publicApiPaths = new Set(['/api/health', '/api/twilio/voice', '/api/twilio/whatsapp']);
+  app.use((req, res, next) => {
+    if (!configuredApiKey || !req.path.startsWith('/api/') || publicApiPaths.has(req.path)) {
+      next();
+      return;
+    }
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
+    const candidate = bearer || apiKeyHeader;
+    const candBuf = Buffer.from(candidate, 'utf8');
+    const keyBuf = Buffer.from(configuredApiKey, 'utf8');
+    if (candBuf.length !== keyBuf.length || !crypto.timingSafeEqual(candBuf, keyBuf)) {
+      res.status(401).json({ error: 'Unauthorized: valid API key required.' });
+      return;
+    }
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
       service: 'SolarFix Voice Global',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      apiKeyProtectionEnabled: Boolean(configuredApiKey),
+      twilioSignatureEnforced: isTwilioVerificationEnforced(),
     });
   });
 
@@ -1460,14 +1678,26 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-cache');
 
     if (range) {
-      const match = /bytes=(\d*)-(\d*)/.exec(range);
-      if (!match) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!match || (!match[1] && !match[2])) {
         res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
         return;
       }
-      const start = match[1] ? Number.parseInt(match[1], 10) : 0;
-      const end = match[2] ? Number.parseInt(match[2], 10) : totalSize - 1;
-      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= totalSize) {
+      let start: number;
+      let end: number;
+      if (!match[1] && match[2]) {
+        const suffixLen = Number.parseInt(match[2], 10);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+          return;
+        }
+        start = Math.max(0, totalSize - suffixLen);
+        end = totalSize - 1;
+      } else {
+        start = Number.parseInt(match[1], 10);
+        end = match[2] ? Number.parseInt(match[2], 10) : totalSize - 1;
+      }
+      if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start > end || start >= totalSize) {
         res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
         return;
       }
@@ -1607,9 +1837,7 @@ async function startServer() {
       broadcastState();
       res.json({ ok: true, cached: false, session, state: getOperationalState() });
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Failed to generate replay audio.';
-      res.status(500).json({ error: message });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to generate replay audio.') });
     }
   });
 
@@ -1768,9 +1996,7 @@ async function startServer() {
       broadcastState();
       res.json({ ok: true, cached: false, session, state: getOperationalState() });
     } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to generate English audio replay.',
-      });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to generate English audio replay.') });
     }
   });
 
@@ -1915,9 +2141,7 @@ Provide:
       broadcastState();
       res.json({ ok: true, qaAudit, session, state: getOperationalState() });
     } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to run safety QA audit.',
-      });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to run safety QA audit.') });
     }
   });
 
@@ -1996,9 +2220,7 @@ Provide:
       broadcastState();
       res.json({ ok: true, smsRecap, session, state: getOperationalState() });
     } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to send homeowner SMS recap.',
-      });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to send homeowner SMS recap.') });
     }
   });
 
@@ -2175,29 +2397,25 @@ Provide:
   });
 
   app.post('/api/tickets', (req, res) => {
-    const {
-      tenantId,
-      siteId,
-      customerName,
-      phone,
-      faultCode,
-      issueSummary,
-      priority,
-      assignedTechnician,
-      scheduledWindow,
-    } = req.body;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const validTenantIds = new Set(EPC_TENANTS.map((t) => t.tenantId));
+    const tenantIdRaw = String(body.tenantId || 'EPC-NA');
+    const tenantId = validTenantIds.has(tenantIdRaw) && tenantIdRaw !== 'EPC-ALL' ? tenantIdRaw : 'EPC-NA';
+    const rawPriority = String(body.priority || 'standard');
+    const priority: DispatchTicket['priority'] =
+      rawPriority === 'urgent' || rawPriority === 'resolved_remotely' ? rawPriority : 'standard';
     const newTicket: DispatchTicket = {
       id: `TKT-${Math.floor(9100 + Math.random() * 899)}`,
-      tenantId: tenantId || 'EPC-NA',
-      siteId: siteId || 'SF-1042',
-      customerName: customerName || 'Walk-in Caller',
-      phone: phone || 'On file',
-      faultCode: faultCode || 'MANUAL',
-      issueSummary: issueSummary || 'Operator scheduled field check',
-      priority: priority || 'standard',
+      tenantId,
+      siteId: String(body.siteId || 'SF-1042').trim().slice(0, 24),
+      customerName: String(body.customerName || 'Walk-in Caller').trim().slice(0, 80),
+      phone: String(body.phone || 'On file').trim().slice(0, 32),
+      faultCode: String(body.faultCode || 'MANUAL').trim().toUpperCase().slice(0, 16),
+      issueSummary: String(body.issueSummary || 'Operator scheduled field check').trim().slice(0, 400),
+      priority,
       status: 'scheduled',
-      assignedTechnician: assignedTechnician || 'Maya Lin (Master Solar Tech)',
-      scheduledWindow: scheduledWindow || 'Tomorrow 9:00 AM - 11:00 AM',
+      assignedTechnician: String(body.assignedTechnician || 'Maya Lin (Master Solar Tech)').trim().slice(0, 80),
+      scheduledWindow: String(body.scheduledWindow || 'Tomorrow 9:00 AM - 11:00 AM').trim().slice(0, 64),
       warrantyCovered: true,
       createdAt: 'Just now',
       channel: 'operator',
@@ -2301,6 +2519,10 @@ Provide:
   });
 
   app.post('/api/switchboard/simulate', (req, res) => {
+    if (state.sites.length === 0) {
+      res.status(400).json({ error: 'No sites available to simulate switchboard calls.' });
+      return;
+    }
     const mode = String(req.body?.mode || 'wave');
     if (mode === 'single') {
       const site = state.sites[Math.floor(Math.random() * state.sites.length)];
@@ -2475,7 +2697,13 @@ Provide:
         reason?: string;
       };
 
-      const site = state.sites.find((s) => s.siteId === siteId) ?? state.sites[0];
+      const site = siteId
+        ? state.sites.find((s) => s.siteId.toUpperCase() === siteId.trim().toUpperCase())
+        : state.sites[0];
+      if (!site) {
+        res.status(404).json({ error: `Site ${siteId} not found.` });
+        return;
+      }
       const fault = site.activeFaultCode ? FAULT_CATALOG[site.activeFaultCode] : null;
       const targetLang = callerLanguage || site.preferredLanguage || 'en';
       const recentTools = state.toolLogs.slice(0, 6).map((t) => t.resultSummary);
@@ -2600,9 +2828,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       broadcastState();
       res.json({ brief, state: getOperationalState() });
     } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to generate whisper brief',
-      });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to generate whisper brief.') });
     }
   });
 
@@ -2647,16 +2873,36 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         targetLang,
       });
     } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Translation failed',
-      });
+      res.status(500).json({ error: safeErrorMessage(error, 'Translation failed.') });
     }
   });
 
-  // Compliance & Privacy Settings
+  // Compliance & Privacy Settings (strict allowlist validation)
+  const ALLOWED_RESIDENCY = new Set<ComplianceSettings['gdprDataResidency']>([
+    'eu-central',
+    'us-west',
+    'br-south',
+    'me-central',
+    'apac-south',
+    'jp-east',
+  ]);
   app.patch('/api/compliance', (req, res) => {
-    const patch = req.body as Partial<ComplianceSettings>;
-    state.compliance = { ...state.compliance, ...patch };
+    const patch = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof patch.announceRecordingConsent === 'boolean') {
+      state.compliance.announceRecordingConsent = patch.announceRecordingConsent;
+    }
+    if (typeof patch.redactPiiInTranscripts === 'boolean') {
+      state.compliance.redactPiiInTranscripts = patch.redactPiiInTranscripts;
+    }
+    if (typeof patch.enforceNecIecSafetyGate === 'boolean') {
+      state.compliance.enforceNecIecSafetyGate = patch.enforceNecIecSafetyGate;
+    }
+    if (
+      typeof patch.gdprDataResidency === 'string' &&
+      ALLOWED_RESIDENCY.has(patch.gdprDataResidency as ComplianceSettings['gdprDataResidency'])
+    ) {
+      state.compliance.gdprDataResidency = patch.gdprDataResidency as ComplianceSettings['gdprDataResidency'];
+    }
     broadcastState();
     res.json({ compliance: state.compliance });
   });
@@ -2723,15 +2969,21 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
 
   // Real Twilio Voice Webhook -> Multi-tenant DID lookup & TwiML Stream
   app.post('/api/twilio/voice', (req, res) => {
-    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+    if (!verifyTwilioRequestSignature(req)) {
+      res.status(403).type('text/plain').send('Invalid Twilio webhook signature.');
+      return;
+    }
+    const host = sanitizeHostHeader(req.headers['x-forwarded-host'] || req.headers.host, 'localhost:3000');
     const proto =
-      req.headers['x-forwarded-proto'] === 'http' && !String(host).includes('run.app')
+      req.headers['x-forwarded-proto'] === 'http' && !host.includes('run.app')
         ? 'ws'
         : 'wss';
     const calledDid = String(req.body?.To || '');
     const matchedTenant =
       EPC_TENANTS.find((t) => t.twilioDidNumber === calledDid) ?? EPC_TENANTS[0];
-    const streamUrl = `${proto}://${host}/twilio/media-stream?tenantId=${encodeURIComponent(matchedTenant.tenantId)}`;
+    const streamUrl = escapeXml(
+      `${proto}://${host}/twilio/media-stream?tenantId=${encodeURIComponent(matchedTenant.tenantId)}`
+    );
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
@@ -2743,13 +2995,19 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
 
   // Real Twilio WhatsApp Business Webhook
   app.post('/api/twilio/whatsapp', async (req, res) => {
-    const from = String(req.body?.From || 'WhatsApp Caller');
-    const bodyText = String(req.body?.Body || '').trim();
-    const mediaUrl = String(req.body?.MediaUrl0 || '');
+    if (!verifyTwilioRequestSignature(req)) {
+      res.status(403).type('text/plain').send('Invalid Twilio webhook signature.');
+      return;
+    }
+    const from = String(req.body?.From || 'WhatsApp Caller').slice(0, 64);
+    const bodyText = String(req.body?.Body || '').trim().slice(0, 1200);
+    const mediaUrl = String(req.body?.MediaUrl0 || '').slice(0, 500);
 
-    const replyText = process.env.GEMINI_API_KEY
-      ? (
-          await runToolGroundedTurn(
+    let replyText = 'SolarFix Voice received your WhatsApp diagnostic message.';
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const turn = await withTimeout(
+          runToolGroundedTurn(
             [
               {
                 text: `Inbound WhatsApp message from ${from}: "${bodyText}"${
@@ -2760,13 +3018,19 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
             'auto',
             'EPC-ALL',
             'twilio_whatsapp'
-          )
-        ).reply
-      : 'SolarFix Voice received your WhatsApp diagnostic message.';
+          ),
+          25_000,
+          'Twilio WhatsApp triage'
+        );
+        if (turn.reply) replyText = turn.reply;
+      } catch (err) {
+        console.error('[SolarFix] WhatsApp webhook AI fallback:', err);
+      }
+    }
 
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Message>${replyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</Message>
+  <Message>${escapeXml(replyText)}</Message>
 </Response>`;
     res.type('text/xml').send(twiml);
   });
@@ -2787,13 +3051,19 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         language?: LanguageCode;
       };
 
-      const site = state.sites.find((s) => s.siteId === siteId) ?? state.sites[0];
+      const site = siteId
+        ? state.sites.find((s) => s.siteId.toUpperCase() === siteId.trim().toUpperCase())
+        : state.sites[0];
+      if (!site) {
+        res.status(404).json({ error: `Site ${siteId} not found.` });
+        return;
+      }
       const nowLabel = new Date().toLocaleTimeString('en-US', {
         hour: '2-digit',
         minute: '2-digit',
       });
 
-      let resolvedImageBase64 = imageBase64;
+      let resolvedImage: { data: string; mimeType: string } | null = null;
       let publicImageUrl: string | undefined;
       if (useSamplePhoto) {
         const samplePath = path.resolve(
@@ -2801,9 +3071,19 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
           'src/assets/images/sample_inverter_fault_display_1796500219114.jpg'
         );
         if (fs.existsSync(samplePath)) {
-          resolvedImageBase64 = fs.readFileSync(samplePath).toString('base64');
+          resolvedImage = {
+            data: fs.readFileSync(samplePath).toString('base64'),
+            mimeType: 'image/jpeg',
+          };
           publicImageUrl = '/src/assets/images/sample_inverter_fault_display_1796500219114.jpg';
         }
+      } else if (imageBase64) {
+        const validated = parseValidatedImageBase64(imageBase64);
+        if ('error' in validated) {
+          res.status(400).json({ error: validated.error });
+          return;
+        }
+        resolvedImage = validated;
       }
 
       const customerMsg: WhatsAppMessage = {
@@ -2824,11 +3104,11 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       state.whatsappMessages = [...state.whatsappMessages, customerMsg];
 
       const parts: Array<Record<string, unknown>> = [];
-      if (resolvedImageBase64) {
+      if (resolvedImage) {
         parts.push({
           inlineData: {
-            mimeType: 'image/jpeg',
-            data: resolvedImageBase64.replace(/^data:image\/\w+;base64,/, ''),
+            mimeType: resolvedImage.mimeType,
+            data: resolvedImage.data,
           },
         });
       }
@@ -2859,18 +3139,12 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
 
       res.json({ customerMsg, agentMsg, state: getOperationalState() });
     } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'WhatsApp triage failed',
-      });
+      res.status(500).json({ error: safeErrorMessage(error, 'WhatsApp triage failed.') });
     }
   });
 
-  // Multimodal Vision Inspection
+  // Multimodal Vision Inspection with Annotated Hotspot Overlays
   app.post('/api/ai/vision-inspect', async (req, res) => {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(500).json({ error: 'GEMINI_API_KEY is not configured.' });
-      return;
-    }
     try {
       const { imageBase64, useSampleFaultImage, siteId, language } = req.body as {
         imageBase64?: string;
@@ -2879,8 +3153,17 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         language?: LanguageCode;
       };
 
-      let imgData = imageBase64?.replace(/^data:image\/\w+;base64,/, '') || '';
-      if (useSampleFaultImage && !imgData) {
+      let imgData = '';
+      let imgMime = 'image/jpeg';
+      if (imageBase64) {
+        const validated = parseValidatedImageBase64(imageBase64);
+        if ('error' in validated) {
+          res.status(400).json({ error: validated.error });
+          return;
+        }
+        imgData = validated.data;
+        imgMime = validated.mimeType;
+      } else if (useSampleFaultImage) {
         const samplePath = path.resolve(
           __dirname,
           'src/assets/images/sample_inverter_fault_display_1796500219114.jpg'
@@ -2894,25 +3177,495 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         return;
       }
 
-      const site = state.sites.find((s) => s.siteId === siteId) ?? state.sites[0];
-      const { reply, executedTools } = await runToolGroundedTurn(
-        [
-          { inlineData: { mimeType: 'image/jpeg', data: imgData } },
-          {
-            text: `The caller for site ${site.siteId} (${site.customerName}) shared this photo of their inverter / electrical panel. Read any visible fault codes, voltage readings, or LED states, look up telemetry, verify the fault code safety rules, and provide concise next steps.`,
-          },
-        ],
-        language || site.preferredLanguage,
-        site.tenantId,
-        'gemini_live_web'
-      );
+      const site = siteId
+        ? state.sites.find((s) => s.siteId.toUpperCase() === siteId.trim().toUpperCase())
+        : state.sites[0];
+      if (!site) {
+        res.status(404).json({ error: `Site ${siteId} not found.` });
+        return;
+      }
+      const fallbackHotspots = (faultCode: string | null): PhotoHotspot[] => [
+        {
+          id: 'hs-lcd',
+          label: faultCode ? `LCD Code ${faultCode}` : 'Inverter LCD Display',
+          severity: faultCode === 'B-114' ? 'critical' : 'warning',
+          xPct: 33,
+          yPct: 26,
+          wPct: 34,
+          hPct: 24,
+          finding: faultCode
+            ? `Fault code ${faultCode} visible on inverter display panel.`
+            : 'Read LCD telemetry screen for active alarm codes and grid voltage.',
+          safetyAction:
+            faultCode === 'B-114'
+              ? 'Do not open enclosure — schedule certified high-voltage technician.'
+              : 'Verify grid voltage reading against regional standard before cycling AC breaker.',
+        },
+        {
+          id: 'hs-led',
+          label: 'Fault Status LED',
+          severity: faultCode === 'B-114' ? 'critical' : 'warning',
+          xPct: 68,
+          yPct: 32,
+          wPct: 12,
+          hPct: 14,
+          finding: 'Illuminated fault indicator confirms protective relay disconnect.',
+          safetyAction: 'Record blink pattern for OEM warranty evidence packet.',
+        },
+        {
+          id: 'hs-enclosure',
+          label: 'Sealed Enclosure Warning',
+          severity: 'info',
+          xPct: 24,
+          yPct: 60,
+          wPct: 52,
+          hPct: 24,
+          finding: 'High-voltage DC cabling enters lower inverter housing.',
+          safetyAction: 'Keep front cover closed. Use only the exterior AC disconnect switch.',
+        },
+      ];
 
-      res.json({ reply, executedTools, state: getOperationalState() });
-    } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Vision inspection failed',
+      let reply = '';
+      let executedTools: ToolExecutionLog[] = [];
+      let hotspots: PhotoHotspot[] = fallbackHotspots(site.activeFaultCode);
+      let annotationSource: 'gemini_vision' | 'diagnostic_overlay' = 'diagnostic_overlay';
+
+      if (process.env.GEMINI_API_KEY) {
+        try {
+          const visionResult = await withTimeout(
+            runToolGroundedTurn(
+              [
+                { inlineData: { mimeType: imgMime, data: imgData } },
+                {
+                  text: `The caller for site ${site.siteId} (${site.customerName}) shared this photo of their inverter / electrical panel. Read any visible fault codes, voltage readings, or LED states, look up telemetry, verify the fault code safety rules, and provide concise next steps.`,
+                },
+              ],
+              language || site.preferredLanguage,
+              site.tenantId,
+              'gemini_live_web'
+            ),
+            20_000,
+            'Vision diagnostic turn'
+          );
+          reply = visionResult.reply;
+          executedTools = visionResult.executedTools;
+        } catch (err) {
+          console.error('[SolarFix] Vision turn fallback:', err);
+          reply = `Diagnostic overlay generated for ${site.siteId}${
+            site.activeFaultCode ? ` (fault ${site.activeFaultCode})` : ''
+          }. Live visual readout timed out — please retry or inspect the LCD code manually.`;
+        }
+
+        try {
+          const boxInteraction = (await withTimeout(
+            ai.interactions.create({
+              model: 'gemini-helium',
+              input: [
+                {
+                  type: 'image',
+                  data: imgData,
+                  mime_type: imgMime,
+                },
+                {
+                  type: 'text',
+                  text: `Identify up to 4 bounding-box regions of interest on this solar inverter / electrical panel photo (e.g., LCD fault code, red/amber LED indicator, breaker/disconnect switch, wiring/enclosure hazard). Return percentage coordinates (0-100) for xPct, yPct, wPct, hPct. Keep labels concise (2-4 words).`,
+                },
+              ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  hotspots: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        label: { type: 'string' },
+                        severity: { type: 'string', enum: ['critical', 'warning', 'info'] },
+                        xPct: { type: 'number' },
+                        yPct: { type: 'number' },
+                        wPct: { type: 'number' },
+                        hPct: { type: 'number' },
+                        finding: { type: 'string' },
+                        safetyAction: { type: 'string' },
+                      },
+                      required: ['label', 'severity', 'xPct', 'yPct', 'wPct', 'hPct', 'finding', 'safetyAction'],
+                    },
+                  },
+                },
+                required: ['hotspots'],
+              },
+            },
+            store: false,
+            } as never),
+            12_000,
+            'Vision hotspot extraction'
+          )) as {
+            outputs?: Array<{ type?: string; text?: string }>;
+          };
+          const rawJson = boxInteraction.outputs?.find((o) => o.type === 'text' && o.text)?.text;
+          if (rawJson) {
+            const parsed = JSON.parse(rawJson) as { hotspots?: Array<Omit<PhotoHotspot, 'id'>> };
+            if (Array.isArray(parsed.hotspots) && parsed.hotspots.length > 0) {
+              hotspots = parsed.hotspots.slice(0, 4).map((h, idx) => ({
+                id: `hs-ai-${idx + 1}`,
+                label: String(h.label || `Region ${idx + 1}`).slice(0, 32),
+                severity:
+                  h.severity === 'critical' || h.severity === 'warning' || h.severity === 'info'
+                    ? h.severity
+                    : 'warning',
+                xPct: Math.max(0, Math.min(92, Number(h.xPct) || 10)),
+                yPct: Math.max(0, Math.min(92, Number(h.yPct) || 10)),
+                wPct: Math.max(8, Math.min(85, Number(h.wPct) || 24)),
+                hPct: Math.max(8, Math.min(85, Number(h.hPct) || 20)),
+                finding: String(h.finding || 'Detected area on inverter panel.'),
+                safetyAction: String(h.safetyAction || 'Verify safe isolation before handling.'),
+              }));
+              annotationSource = 'gemini_vision';
+            }
+          }
+        } catch {
+          // Keep clean fallback diagnostic overlays if bounding-box extraction fails
+        }
+      } else {
+        reply = `Diagnostic overlay generated for ${site.siteId}${
+          site.activeFaultCode ? ` (fault ${site.activeFaultCode})` : ''
+        }. Configure GEMINI_API_KEY for live multimodal LCD reading.`;
+      }
+
+      res.json({
+        reply,
+        executedTools,
+        hotspots,
+        annotationSource,
+        faultCode: site.activeFaultCode,
+        state: getOperationalState(),
       });
+    } catch (error) {
+      res.status(500).json({ error: safeErrorMessage(error, 'Vision inspection failed.') });
     }
+  });
+
+  // Van Parts Inventory Management
+  app.get('/api/inventory', (_req, res) => {
+    res.json({ items: state.vanInventory });
+  });
+
+  app.post('/api/inventory', (req, res) => {
+    const { sku, partName, category, truckId, quantity, minStock, unitCostUsd, compatibleBrands } =
+      req.body as Partial<VanInventoryItem>;
+    if (!sku?.trim() || !partName?.trim()) {
+      res.status(400).json({ error: 'SKU and part name are required.' });
+      return;
+    }
+    const validCategories: VanInventoryItem['category'][] = [
+      'inverter',
+      'breaker',
+      'connector',
+      'battery',
+      'sensor',
+    ];
+    const nextItem: VanInventoryItem = {
+      id: `INV-${Date.now().toString().slice(-5)}`,
+      sku: sku.trim().toUpperCase().slice(0, 32),
+      partName: partName.trim().slice(0, 80),
+      category: category && validCategories.includes(category) ? category : 'connector',
+      truckId: (truckId || 'Van-01 · SF Bay').trim().slice(0, 40),
+      quantity: Math.max(0, Math.floor(Number(quantity) || 0)),
+      minStock: Math.max(0, Math.floor(Number(minStock) || 1)),
+      unitCostUsd: Math.max(0, Number(unitCostUsd) || 0),
+      compatibleBrands: (compatibleBrands || 'Universal').trim().slice(0, 60),
+    };
+    state.vanInventory = [nextItem, ...state.vanInventory];
+    broadcastState();
+    res.status(201).json({ ok: true, item: nextItem, state: getOperationalState() });
+  });
+
+  app.patch('/api/inventory/:id', (req, res) => {
+    const item = state.vanInventory.find((i) => i.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Inventory item not found.' });
+      return;
+    }
+    const { delta, quantity, minStock, truckId } = req.body as {
+      delta?: number;
+      quantity?: number;
+      minStock?: number;
+      truckId?: string;
+    };
+    if (typeof delta === 'number' && Number.isFinite(delta)) {
+      item.quantity = Math.max(0, Math.floor(item.quantity + delta));
+    } else if (typeof quantity === 'number' && Number.isFinite(quantity)) {
+      item.quantity = Math.max(0, Math.floor(quantity));
+    }
+    if (typeof minStock === 'number' && Number.isFinite(minStock)) {
+      item.minStock = Math.max(0, Math.floor(minStock));
+    }
+    if (typeof truckId === 'string' && truckId.trim()) {
+      item.truckId = truckId.trim().slice(0, 40);
+    }
+    broadcastState();
+    res.json({ ok: true, item, state: getOperationalState() });
+  });
+
+  // Bulk OEM Site Onboarding via CSV
+  app.post('/api/sites/import-csv', (req, res) => {
+    const { csvText } = req.body as { csvText?: string };
+    if (!csvText || typeof csvText !== 'string' || !csvText.trim()) {
+      res.status(400).json({ error: 'Provide CSV content to import.' });
+      return;
+    }
+    const lines = csvText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) {
+      res.status(400).json({ error: 'CSV contains no rows.' });
+      return;
+    }
+
+    const regionCoords: Record<SolarSite['region'], { lat: number; lng: number; tenantId: string; grid: string }> = {
+      NA: { lat: 39.7392, lng: -104.9903, tenantId: 'EPC-NA', grid: 'IEEE 1547 · 240V/60Hz' },
+      EU: { lat: 50.1109, lng: 8.6821, tenantId: 'EPC-EU', grid: 'EN 50549 · 230V/50Hz' },
+      LATAM: { lat: -15.7975, lng: -47.8919, tenantId: 'EPC-LATAM', grid: 'ANEEL REN 1000 · 220V/60Hz' },
+      MENA: { lat: 24.7136, lng: 46.6753, tenantId: 'EPC-MENA', grid: 'DEWA DRRG · 230V/50Hz' },
+      APAC: { lat: 19.076, lng: 72.8777, tenantId: 'EPC-APAC', grid: 'CEA Regs · 230V/50Hz' },
+    };
+
+    const parseCsvLine = (line: string): string[] => {
+      const cells: string[] = [];
+      let cur = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && line[i + 1] === '"') {
+            cur += '"';
+            i += 1;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch === ',' && !inQuotes) {
+          cells.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      cells.push(cur.trim());
+      return cells;
+    };
+
+    const firstRow = parseCsvLine(lines[0]).map((c) => c.toLowerCase());
+    const hasHeader = firstRow.includes('siteid') || firstRow.includes('site_id') || firstRow.includes('customername');
+    const dataRows = hasHeader ? lines.slice(1) : lines;
+    if (dataRows.length === 0) {
+      res.status(400).json({ error: 'No site rows found after header.' });
+      return;
+    }
+    if (dataRows.length > 100) {
+      res.status(400).json({ error: 'Limit bulk CSV imports to 100 sites per batch.' });
+      return;
+    }
+
+    let created = 0;
+    let updated = 0;
+    const skipped: string[] = [];
+    const allowedRegions: SolarSite['region'][] = ['NA', 'EU', 'LATAM', 'MENA', 'APAC'];
+    const allowedLangs: Array<Exclude<LanguageCode, 'auto'>> = [
+      'en',
+      'es',
+      'de',
+      'fr',
+      'pt',
+      'pt-br',
+      'ar',
+      'hi',
+      'ja',
+    ];
+
+    for (const rawLine of dataRows) {
+      const cols = parseCsvLine(rawLine);
+      const siteId = (cols[0] || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16);
+      const customerName = neutralizeCsvFormula(cols[1] || '').slice(0, 60);
+      if (!siteId || !customerName) {
+        skipped.push(rawLine.slice(0, 40));
+        continue;
+      }
+      const city = neutralizeCsvFormula(cols[2] || 'Unknown City').slice(0, 50);
+      const rawRegion = (cols[3] || 'NA').toUpperCase() as SolarSite['region'];
+      const region = allowedRegions.includes(rawRegion) ? rawRegion : 'NA';
+      const rawLang = (cols[4] || 'en').toLowerCase() as Exclude<LanguageCode, 'auto'>;
+      const preferredLanguage = allowedLangs.includes(rawLang) ? rawLang : 'en';
+      const inverterBrand = neutralizeCsvFormula(cols[5] || 'SolarEdge').slice(0, 32);
+      const inverterModel = neutralizeCsvFormula(cols[6] || 'Standard Hybrid').slice(0, 48);
+      const systemSizeKw = Math.max(1, Math.min(500, Number(cols[7]) || 8.0));
+      const gridDefaults = regionCoords[region];
+      const gridStandard = neutralizeCsvFormula(cols[8] || gridDefaults.grid).slice(0, 48);
+      const phone = (cols[9] || '+1 (000) 555-0100').slice(0, 32);
+      const jitterLat = ((siteId.charCodeAt(0) + siteId.charCodeAt(siteId.length - 1)) % 9) - 4;
+      const jitterLng = ((siteId.length * 7 + customerName.charCodeAt(0)) % 9) - 4;
+
+      const existing = state.sites.find((s) => s.siteId === siteId);
+      if (existing) {
+        existing.customerName = customerName;
+        existing.city = city;
+        existing.address = city;
+        existing.region = region;
+        existing.tenantId = gridDefaults.tenantId;
+        existing.preferredLanguage = preferredLanguage;
+        existing.inverterBrand = inverterBrand;
+        existing.inverterModel = inverterModel;
+        existing.systemSizeKw = systemSizeKw;
+        existing.gridStandard = gridStandard;
+        existing.phone = phone;
+        updated += 1;
+      } else {
+        state.sites.push({
+          siteId,
+          tenantId: gridDefaults.tenantId,
+          customerName,
+          phone,
+          address: city,
+          city,
+          lat: Number((gridDefaults.lat + jitterLat * 0.6).toFixed(3)),
+          lng: Number((gridDefaults.lng + jitterLng * 0.8).toFixed(3)),
+          region,
+          preferredLanguage,
+          gridStandard,
+          gridFrequencyHz: region === 'NA' || region === 'LATAM' ? 60.0 : 50.0,
+          inverterBrand,
+          inverterModel,
+          oemConnectorId: `oem-${inverterBrand.toLowerCase().replace(/[^a-z]/g, '') || 'solaredge'}`,
+          serialNumber: `${inverterBrand.slice(0, 3).toUpperCase()}-${siteId}-OEM`,
+          systemSizeKw,
+          batteryModel: 'Standard LFP 10kWh',
+          batterySocPct: 76,
+          gridVoltageV: region === 'NA' ? 240.0 : 230.0,
+          dcString1V: 405.0,
+          dcString2V: 402.5,
+          activeFaultCode: null,
+          status: 'online',
+          warrantyActiveUntil: '2036-12-31',
+          lastTelemetryAt: 'Imported CSV',
+          offlineHours: 0,
+        });
+        created += 1;
+      }
+    }
+
+    broadcastState();
+    res.json({ ok: true, created, updated, skipped, state: getOperationalState() });
+  });
+
+  // 30-Second Spoken Executive Morning Briefing
+  app.post('/api/analytics/executive-briefing', async (req, res) => {
+    const { tenantId = 'EPC-ALL' } = (req.body ?? {}) as { tenantId?: string };
+    const tenant = EPC_TENANTS.find((t) => t.tenantId === tenantId) ?? EPC_TENANTS[0];
+    const scopedSites =
+      tenantId === 'EPC-ALL'
+        ? state.sites
+        : state.sites.filter((s) => s.tenantId === tenantId);
+    const activeOutages = scopedSites.filter((s) => s.activeFaultCode !== null);
+    const risks = computePredictiveRiskScores(scopedSites, state.tickets);
+    const topRisk = risks[0] ?? null;
+    const snap = computeAnalytics(tenantId);
+    const lowStockCount = state.vanInventory.filter((i) => i.quantity <= i.minStock).length;
+
+    const script = [
+      `Good morning. Here is your SolarFix Voice operations briefing for ${tenant.name}.`,
+      activeOutages.length > 0
+        ? `Overnight telemetry flagged ${activeOutages.length} active fault${
+            activeOutages.length === 1 ? '' : 's'
+          } across ${scopedSites.length} monitored sites${
+            state.stormSurge.active ? `, with ${state.stormSurge.stormName} currently active` : ''
+          }.`
+        : `All ${scopedSites.length} monitored sites are currently online with zero overnight outages.`,
+      `Over the last 14 days, voice AI achieved a ${snap.deflectionRatePct} percent deflection rate, saving ${tenant.currencySymbol}${snap.totalSavingsUsd.toLocaleString()} in avoided truck rolls plus ${tenant.currencySymbol}${snap.totalGridExportSavingsUsd.toFixed(
+        0
+      )} in recovered grid export value.`,
+      topRisk
+        ? `Your top predictive risk site is ${topRisk.site.siteId} for ${topRisk.site.customerName}, scored ${topRisk.riskScore} out of 100 — recommended action: ${topRisk.recommendedAction}.`
+        : 'All site risk scores remain nominal today.',
+      lowStockCount > 0
+        ? `Note: ${lowStockCount} dispatch van spare part${lowStockCount === 1 ? ' is' : 's are'} below minimum stock.`
+        : 'Dispatch van parts inventory is fully stocked.',
+    ].join(' ');
+
+    const highlights = {
+      activeOutages: activeOutages.length,
+      totalSites: scopedSites.length,
+      topRiskSiteId: topRisk?.site.siteId ?? null,
+      topRiskScore: topRisk?.riskScore ?? null,
+      deflectionRatePct: snap.deflectionRatePct,
+      totalSavingsLabel: `${tenant.currencySymbol}${snap.totalSavingsUsd.toLocaleString()}`,
+      lowStockCount,
+    };
+
+    const generatedAt = new Date().toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const interaction = (await withTimeout(
+          audioAi.interactions.create({
+            model: 'gemini-3.8-flash-tts',
+            input: [
+              {
+                type: 'text',
+                text: script,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    speaker: 'Briefing',
+                    style: 'calm, crisp, executive morning briefing tone',
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: {
+                speakers: [{ speaker: 'Briefing', voice: 'Zephyr' }],
+              },
+            },
+            store: false,
+          } as never),
+          15_000,
+          'Executive briefing TTS'
+        )) as {
+          output_audio?: { data?: string };
+          outputs?: Array<{ type?: string; data?: string }>;
+        };
+        const base64Audio =
+          interaction.output_audio?.data ||
+          interaction.outputs?.find((o) => o.type === 'audio' && o.data)?.data;
+        if (base64Audio) {
+          res.json({
+            script,
+            audioBase64: base64Audio,
+            mimeType: 'audio/wav',
+            source: 'gemini_tts',
+            generatedAt,
+            highlights,
+          });
+          return;
+        }
+      } catch {
+        // Gracefully fall back to browser speech synthesis
+      }
+    }
+
+    res.json({
+      script,
+      source: 'script_only',
+      generatedAt,
+      highlights,
+    });
   });
 
   // Proactive Outbound Fault Calling Engine
@@ -2922,8 +3675,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       return;
     }
     try {
-      const { siteId } = req.body as { siteId: string };
-      const site = state.sites.find((s) => s.siteId === siteId) ?? state.sites[0];
+      const { siteId } = req.body as { siteId?: string };
+      const site = siteId
+        ? state.sites.find((s) => s.siteId.toUpperCase() === siteId.trim().toUpperCase())
+        : state.sites[0];
+      if (!site) {
+        res.status(404).json({ error: `Site ${siteId} not found.` });
+        return;
+      }
       const tenant = EPC_TENANTS.find((t) => t.tenantId === site.tenantId) ?? EPC_TENANTS[0];
       const offlineHrs = site.offlineHours || 2.0;
       const estimatedLoss = (
@@ -2965,9 +3724,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
 
       res.json({ ok: true, session, reply, executedTools, state: getOperationalState() });
     } catch (error) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Outbound trigger failed',
-      });
+      res.status(500).json({ error: safeErrorMessage(error, 'Outbound trigger failed.') });
     }
   });
 
@@ -3045,8 +3802,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         state: getOperationalState(),
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to run solar triage';
-      res.status(500).json({ error: message });
+      res.status(500).json({ error: safeErrorMessage(error, 'Failed to run solar triage.') });
     }
   });
 
@@ -3068,13 +3824,15 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       });
       res.json({ answer: response.text ?? '' });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Strategy advisor error';
-      res.status(500).json({ error: message });
+      res.status(500).json({ error: safeErrorMessage(error, 'Strategy advisor request failed.') });
     }
   });
 
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
@@ -3094,10 +3852,10 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   }
 
   const server = http.createServer(app);
-  const liveWss = new WebSocketServer({ noServer: true });
-  const translateWss = new WebSocketServer({ noServer: true });
-  const twilioWss = new WebSocketServer({ noServer: true });
-  const stateWss = new WebSocketServer({ noServer: true });
+  const liveWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
+  const translateWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+  const twilioWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const stateWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
 
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
