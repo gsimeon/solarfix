@@ -131,6 +131,21 @@ describe('SolarFix safety engine, recovery truthfulness & persistence health', (
     assert.equal(readBody.executionMode, 'simulated_demo');
     assert.equal(readBody.physicallyVerified, false);
 
+    const beforeState = (await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${API_KEY}` },
+      })
+    ).json()) as {
+      sites: Array<{
+        siteId: string;
+        status: string;
+        activeFaultCode: string | null;
+        gridVoltageV: number;
+      }>;
+    };
+    const beforeSite = beforeState.sites.find((s) => s.siteId === 'SF-1042');
+    assert.ok(beforeSite, 'SF-1042 must exist');
+
     const beforeAnalytics = (await (
       await fetch(`${BASE_URL}/api/analytics`, {
         headers: { Authorization: `Bearer ${API_KEY}` },
@@ -151,15 +166,53 @@ describe('SolarFix safety engine, recovery truthfulness & persistence health', (
       recoveryStatus: string;
       executionMode: string;
       physicallyVerified: boolean;
+      hardwareStatusUnchanged: boolean;
+      siteHardwareStatus: string;
+      siteActiveFaultCode: string | null;
     };
     assert.equal(simBody.ok, true);
     assert.equal(simBody.recoveryStatus, 'simulated_recovery');
     assert.equal(simBody.executionMode, 'simulated_demo');
+    assert.equal(simBody.hardwareStatusUnchanged, true);
+    assert.equal(simBody.siteHardwareStatus, beforeSite.status);
+    assert.equal(simBody.siteActiveFaultCode, beforeSite.activeFaultCode);
     assert.equal(
       simBody.physicallyVerified,
       false,
       'Simulated demo commands must never claim physical verification'
     );
+
+    const afterState = (await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${API_KEY}` },
+      })
+    ).json()) as {
+      sites: Array<{
+        siteId: string;
+        status: string;
+        activeFaultCode: string | null;
+        gridVoltageV: number;
+        lastSimulatedAction?: { command: string };
+      }>;
+    };
+    const afterSite = afterState.sites.find((s) => s.siteId === 'SF-1042');
+    assert.ok(afterSite, 'SF-1042 must still exist');
+    assert.equal(
+      afterSite.status,
+      beforeSite.status,
+      'Simulated recovery must never overwrite confirmed site status'
+    );
+    assert.equal(
+      afterSite.activeFaultCode,
+      beforeSite.activeFaultCode,
+      'Simulated recovery must never clear confirmed activeFaultCode'
+    );
+    assert.equal(
+      afterSite.gridVoltageV,
+      beforeSite.gridVoltageV,
+      'Simulated recovery must never overwrite confirmed gridVoltageV'
+    );
+    assert.equal(afterSite.lastSimulatedAction?.command, 'soft_reboot');
 
     const afterAnalytics = (await (
       await fetch(`${BASE_URL}/api/analytics`, {

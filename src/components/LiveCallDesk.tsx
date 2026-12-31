@@ -1268,7 +1268,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                         )}
                         {c.outcome === 'simulated_recovery' && (
                           <span className="text-amber-700">
-                            Simulated Recovery · {c.estimatedSavingsLabel}
+                            Simulated Demo (Hardware unchanged) · {c.estimatedSavingsLabel}
                           </span>
                         )}
                         {c.outcome === 'dispatched' && (

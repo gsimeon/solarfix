@@ -60,6 +60,12 @@ export interface SolarSite {
   lastTelemetryAt: string;
   offlineHours?: number;
   outboundConsent?: boolean;
+  lastSimulatedAction?: {
+    command: string;
+    at: string;
+    projectedStatus: 'online';
+    ticketId?: string;
+  };
 }
 
 export interface FaultDefinition {

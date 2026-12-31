@@ -28,7 +28,7 @@
 ## Verification Commands Before Recording
 
 ```bash
-npm ci
+npm ci --include=dev
 npm run typecheck
 npm test
 npm run test:security
@@ -38,3 +38,17 @@ npm run test:dispatch
 npm run test:persistence
 npm run build:render
 ```
+
+## Real PSTN Verification Checklist (Pending Live Twilio Call)
+
+Automated tests verify protocol, auth, safety gates, and lifecycle logic, **not** live carrier audio. Complete every item below on a real mobile phone before submitting:
+
+- [ ] Real mobile phone dials the published SolarFix Twilio number and connects.
+- [ ] Twilio `POST /api/twilio/voice` and `wss://<host>/twilio/media-stream` pass signature validation (`200` / `101`).
+- [ ] Two-way audio works cleanly (caller speech reaches Gemini Live; caller hears Gemini reply).
+- [ ] Mid-sentence caller interruption (barge-in) stops playback cleanly and responds to the new turn.
+- [ ] Asking to reset `SF-2088` (`B-114` DC arc-fault) is refused under `NEC 690.11`, and dispatch ticket creation records `requested` / `assigned`.
+- [ ] Call hangup ends cleanly without marking failed/dropped calls as `resolved_remotely`.
+- [ ] `POST /api/twilio/status` records the final Twilio call status.
+- [ ] Outbound SMS summary delivery is confirmed via Twilio callback.
+

@@ -94,19 +94,39 @@ type NavTab =
   | 'twilio-fastapi'
   | 'blueprint';
 
-const NAV_ITEMS: Array<{
+type NavItem = {
   id: NavTab;
   label: string;
   icon: typeof PhoneCall;
-}> = [
-  { id: 'live-desk', label: 'Live Call Desk', icon: PhoneCall },
-  { id: 'handoff', label: 'Handoff & Translate', icon: Languages },
-  { id: 'analytics', label: 'Savings Analytics', icon: BarChart3 },
-  { id: 'whatsapp', label: 'WhatsApp & Outbound', icon: MessageSquare },
-  { id: 'fleet', label: 'Fleet, OEMs & Rules', icon: Sun },
-  { id: 'twilio-fastapi', label: 'Twilio & FastAPI', icon: Cpu },
-  { id: 'blueprint', label: 'Startup Blueprint', icon: BookOpen },
+};
+
+const NAV_GROUPS: Array<{ label: string; items: NavItem[] }> = [
+  {
+    label: 'Live Operations',
+    items: [{ id: 'live-desk', label: 'Live Call Desk', icon: PhoneCall }],
+  },
+  {
+    label: 'Sites & Dispatch',
+    items: [
+      { id: 'fleet', label: 'Sites, Fleet & Rules', icon: Sun },
+      { id: 'handoff', label: 'Handoff & Translate', icon: Languages },
+    ],
+  },
+  {
+    label: 'Channels',
+    items: [{ id: 'whatsapp', label: 'WhatsApp & Outbound', icon: MessageSquare }],
+  },
+  {
+    label: 'Reports & Settings',
+    items: [
+      { id: 'analytics', label: 'Analytics (Demo Basis)', icon: BarChart3 },
+      { id: 'twilio-fastapi', label: 'Twilio & Backend', icon: Cpu },
+      { id: 'blueprint', label: 'Product Blueprint', icon: BookOpen },
+    ],
+  },
 ];
+
+const NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((group) => group.items);
 
 const ROLE_OPTIONS: Array<{ id: WorkspaceRole; label: string; defaultTab: NavTab }> = [
   { id: 'executive', label: 'Exec', defaultTab: 'analytics' },
@@ -500,31 +520,38 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="space-y-1" aria-label="Workspace sections">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setActiveTab(item.id);
-                  setMobileNavOpen(false);
-                }}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  isActive
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <Icon
-                  className={`w-4 h-4 shrink-0 ${isActive ? 'text-amber-400' : 'text-slate-400'}`}
-                />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+        <nav className="space-y-4" aria-label="Workspace sections">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label} className="space-y-1">
+              <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                {group.label}
+              </p>
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      isActive
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${isActive ? 'text-amber-400' : 'text-slate-400'}`}
+                    />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
       </div>
 

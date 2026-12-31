@@ -286,13 +286,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       </div>
 
+      {/* Explicit data-basis notice distinguishing demo baselines from verified measurements */}
+      <div className="px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+        <span>
+          <strong>Data Basis:</strong> Historical trends, energy yield, and truck-roll savings below
+          combine a seeded <strong>demo baseline</strong> with <strong>illustrative estimates</strong>.
+          Simulated recovery commands are excluded from verified resolution counts.
+        </span>
+        <span className="font-mono text-[11px] text-amber-800 whitespace-nowrap">
+          Basis: {analytics.savingsBasis === 'verified' ? 'Verified' : 'Demo baseline'}
+        </span>
+      </div>
+
       {/* 30-Second Spoken Executive Morning Briefing */}
       <ExecutiveBriefingCard activeTenant={activeTenant} />
 
       {/* Top KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs text-slate-500">{rangeDays}-Day Inverter Yield</p>
+          <p className="text-xs text-slate-500">{rangeDays}-Day Inverter Yield (Demo baseline)</p>
           <p className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
             {rangeMetrics.totalYieldKwh.toLocaleString()} kWh
           </p>
@@ -302,7 +314,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs text-slate-500">{rangeDays}-Day Grid Export Savings</p>
+          <p className="text-xs text-slate-500">{rangeDays}-Day Grid Export Savings (Estimate)</p>
           <p className="text-2xl font-bold text-emerald-700 mt-1 font-mono tabular-nums">
             {curr}
             {rangeMetrics.totalExportSavings.toLocaleString(undefined, {
@@ -311,19 +323,19 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             })}
           </p>
           <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
-            Feed-in credit @ {curr}
+            Illustrative @ {curr}
             {activeTenant.tariffPerKwh.toFixed(2)}/kWh
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs text-slate-500">{rangeDays}-Day Truck-Roll Savings</p>
+          <p className="text-xs text-slate-500">{rangeDays}-Day Truck-Roll Savings (Estimate)</p>
           <p className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
             {curr}
             {rangeMetrics.totalSavingsUsd.toLocaleString()}
           </p>
           <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
-            {rangeMetrics.deflectionRatePct}% voice deflection ({rangeMetrics.resolvedRemotely} calls)
+            {rangeMetrics.deflectionRatePct}% demo deflection ({rangeMetrics.resolvedRemotely} calls)
             {(analytics.simulatedRecoveries ?? 0) > 0
               ? ` · ${analytics.simulatedRecoveries} simulated demo (excluded)`
               : ''}
@@ -331,7 +343,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs text-slate-500">Avg Historical Fault Rate</p>
+          <p className="text-xs text-slate-500">Avg Historical Fault Rate (Demo baseline)</p>
           <p
             className={`text-2xl font-bold mt-1 font-mono tabular-nums ${
               rangeMetrics.avgFaultRatePct > 4 ? 'text-red-700' : 'text-slate-900'
@@ -351,10 +363,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                Daily Inverter Yield (kWh)
+                Daily Inverter Yield (kWh) · Demo baseline
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Actual AC generation vs. expected irradiance baseline
+                Modeled AC generation vs. expected irradiance baseline
               </p>
             </div>
             <span className="text-xs font-mono text-amber-700 tabular-nums">
@@ -427,10 +439,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                Grid Export Savings ({curr})
+                Grid Export Savings ({curr}) · Illustrative estimate
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Daily net-metering export credit &amp; cumulative total
+                Modeled net-metering export credit &amp; cumulative total
               </p>
             </div>
             <span className="text-xs font-mono text-emerald-700 tabular-nums">
@@ -516,10 +528,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              Historical Fault Rates by Fault Code (%)
+              Historical Fault Rates by Fault Code (%) · Demo baseline
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Daily incident frequency relative to active fleet size · Click a series to isolate
+              Seeded baseline frequency + live active faults · Click a series to isolate
             </p>
           </div>
 
@@ -616,10 +628,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <div className="flex flex-wrap items-baseline justify-between gap-2 mb-5">
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                Daily Truck-Roll Deflection &amp; Savings
+                Daily Truck-Roll Deflection &amp; Savings (Illustrative)
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                {activeTenant.name} · Remote AI fixes vs. certified dispatches + avoided cost
+                {activeTenant.name} · Demo baseline + verified fixes vs. dispatches
               </p>
             </div>
             <span className="text-xs font-mono text-slate-500 tabular-nums">

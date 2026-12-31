@@ -1085,12 +1085,6 @@ async function executeSolarTool(
       resultSummary = `Blocked remote ${command} on ${site.siteId} (${ruleRef} safety gate)`;
     } else {
       const previousFault = site.activeFaultCode;
-      site.activeFaultCode = null;
-      site.status = 'online';
-      site.gridVoltageV = site.region === 'NA' ? 241.4 : 231.2;
-      site.offlineHours = 0;
-      site.lastTelemetryAt = 'Just now (simulated demo)';
-
       const resolvedTicket: DispatchTicket = {
         id: `TKT-${Math.floor(9100 + Math.random() * 899)}`,
         tenantId: site.tenantId,
@@ -1098,7 +1092,7 @@ async function executeSolarTool(
         customerName: site.customerName,
         phone: site.phone,
         faultCode: previousFault || 'CHECK',
-        issueSummary: `Simulated demo recovery for ${previousFault || 'fault'} via ${command} (${site.gridStandard}). No physical inverter command was transmitted.`,
+        issueSummary: `Simulated demo recovery for ${previousFault || 'fault'} via ${command} (${site.gridStandard}). Confirmed hardware status remains unchanged.`,
         priority: 'standard',
         status: 'in_triage',
         executionMode: 'simulated_demo',
@@ -1111,12 +1105,23 @@ async function executeSolarTool(
       };
       state.tickets = [resolvedTicket, ...state.tickets];
 
+      // Keep confirmed hardware status and telemetry untouched; record simulation separately.
+      site.lastSimulatedAction = {
+        command,
+        at: 'Just now',
+        projectedStatus: 'online',
+        ticketId: resolvedTicket.id,
+      };
+
       result = {
         ok: true,
         siteId: site.siteId,
         command,
         previousFault,
-        newStatus: 'online',
+        projectedDemoStatus: 'online',
+        siteHardwareStatus: site.status,
+        siteActiveFaultCode: site.activeFaultCode,
+        hardwareStatusUnchanged: true,
         gridVoltageV: site.gridVoltageV,
         ticketId: resolvedTicket.id,
         oemControlMode: 'simulated_demo',
@@ -1124,9 +1129,9 @@ async function executeSolarTool(
         recoveryStatus: 'simulated_recovery',
         physicallyVerified: false,
         disclaimer:
-          'Simulated recovery only: local demo telemetry updated without transmitting a physical command to the inverter. Connect a live OEM adapter for hardware confirmation.',
+          'Simulated recovery only: no physical command was transmitted and confirmed hardware status/telemetry remain unchanged. Connect a live OEM adapter for hardware verification.',
       };
-      resultSummary = `Simulated ${command} on ${site.siteId} (demo only, not physically verified) · ${resolvedTicket.id}`;
+      resultSummary = `Simulated ${command} on ${site.siteId} (hardware unchanged, not physically verified) · ${resolvedTicket.id}`;
     }
   } else if (name === 'schedule_technician_dispatch') {
     const siteId = String(args.siteId ?? '').trim().toUpperCase();
@@ -3451,11 +3456,12 @@ Provide:
       createdCalls.push(callRecord);
 
       if (!isUnsafe) {
-        s.activeFaultCode = null;
-        s.status = 'online';
-        s.gridVoltageV = s.region === 'NA' ? 240.0 : 230.2;
-        s.offlineHours = 0;
-        s.lastTelemetryAt = 'Just now (simulated demo)';
+        // Record simulated storm outreach without altering confirmed site hardware status.
+        s.lastSimulatedAction = {
+          command: 'storm_proactive_wave',
+          at: nowLabel,
+          projectedStatus: 'online',
+        };
       }
     }
 

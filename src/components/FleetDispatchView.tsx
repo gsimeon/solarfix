@@ -879,6 +879,11 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
                         Online
                       </span>
                     )}
+                    {s.lastSimulatedAction && (
+                      <div className="text-[11px] text-amber-700 font-medium mt-0.5">
+                        Simulated: {s.lastSimulatedAction.command} ({s.lastSimulatedAction.at}) — unchanged
+                      </div>
+                    )}
                   </td>
                   <td className="py-3 px-6 text-right whitespace-nowrap">
                     <button
