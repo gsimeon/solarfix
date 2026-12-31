@@ -235,10 +235,19 @@ function computeAnalytics(tenantId?: string): AnalyticsSnapshot {
       ? state.tickets.filter((t) => t.tenantId === tenantId)
       : state.tickets;
 
-  // Baseline historical 6-day operations + live Today rollup so charts stay rich and react immediately
+  // Exclude simulated demo records from verified remote resolutions so analytics stay truthful.
+  const isSimulatedTicket = (t: DispatchTicket) =>
+    t.executionMode === 'simulated_demo' || t.recoveryStatus === 'simulated_recovery';
+  const isSimulatedCall = (c: CallSessionRecord) =>
+    c.outcome === 'simulated_recovery' ||
+    c.executionMode === 'simulated_demo' ||
+    c.recoveryStatus === 'simulated_recovery';
   const liveResolved =
-    scopedCalls.filter((c) => c.outcome === 'resolved_remotely').length +
-    scopedTickets.filter((t) => t.status === 'resolved_by_voice').length;
+    scopedCalls.filter((c) => c.outcome === 'resolved_remotely' && !isSimulatedCall(c)).length +
+    scopedTickets.filter((t) => t.status === 'resolved_by_voice' && !isSimulatedTicket(t)).length;
+  const simulatedRecoveries =
+    scopedCalls.filter((c) => isSimulatedCall(c)).length +
+    scopedTickets.filter((t) => isSimulatedTicket(t)).length;
   const liveDispatched = scopedTickets.filter((t) => t.status === 'scheduled').length;
   const liveEscalated =
     scopedCalls.filter((c) => c.outcome === 'escalated').length +
@@ -406,8 +415,12 @@ function computeAnalytics(tenantId?: string): AnalyticsSnapshot {
       count: Math.round(64 * scale) + scopedTickets.filter((t) => t.faultCode === 'E-031').length,
       savingsUsd:
         (Math.round(54 * scale) +
-          scopedTickets.filter((t) => t.faultCode === 'E-031' && t.status === 'resolved_by_voice')
-            .length) *
+          scopedTickets.filter(
+            (t) =>
+              t.faultCode === 'E-031' &&
+              t.status === 'resolved_by_voice' &&
+              !isSimulatedTicket(t)
+          ).length) *
         240,
     },
     {
@@ -416,8 +429,12 @@ function computeAnalytics(tenantId?: string): AnalyticsSnapshot {
       count: Math.round(58 * scale) + scopedTickets.filter((t) => t.faultCode === 'G-202').length,
       savingsUsd:
         (Math.round(52 * scale) +
-          scopedTickets.filter((t) => t.faultCode === 'G-202' && t.status === 'resolved_by_voice')
-            .length) *
+          scopedTickets.filter(
+            (t) =>
+              t.faultCode === 'G-202' &&
+              t.status === 'resolved_by_voice' &&
+              !isSimulatedTicket(t)
+          ).length) *
         195,
     },
     {
@@ -431,6 +448,8 @@ function computeAnalytics(tenantId?: string): AnalyticsSnapshot {
   return {
     totalCalls,
     resolvedRemotely,
+    simulatedRecoveries,
+    savingsBasis: 'demo_baseline',
     dispatchedCount,
     escalatedCount,
     deflectionRatePct,
@@ -1080,8 +1099,10 @@ async function executeSolarTool(
         phone: site.phone,
         faultCode: previousFault || 'CHECK',
         issueSummary: `Simulated demo recovery for ${previousFault || 'fault'} via ${command} (${site.gridStandard}). No physical inverter command was transmitted.`,
-        priority: 'resolved_remotely',
-        status: 'resolved_by_voice',
+        priority: 'standard',
+        status: 'in_triage',
+        executionMode: 'simulated_demo',
+        recoveryStatus: 'simulated_recovery',
         assignedTechnician: 'Simulated Demo (No Hardware Action)',
         scheduledWindow: 'Simulated',
         warrantyCovered: true,
@@ -1738,7 +1759,9 @@ interface AuthContext {
   expiresAt: number;
 }
 
+const WS_TICKET_TTL_MS = 30_000;
 const activeSessions = new Map<string, AuthContext>();
+const pendingWsTickets = new Map<string, { auth: AuthContext; expiresAt: number }>();
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -1832,16 +1855,53 @@ function extractRequestToken(req: express.Request): string {
   return '';
 }
 
-function extractUpgradeToken(request: http.IncomingMessage): string {
+function pruneExpiredWsTickets(now: number): void {
+  if (pendingWsTickets.size < 100) return;
+  for (const [ticket, entry] of pendingWsTickets.entries()) {
+    if (entry.expiresAt <= now) pendingWsTickets.delete(ticket);
+  }
+}
+
+function createWsTicket(auth: AuthContext): { ticket: string; expiresAt: number } {
+  const now = Date.now();
+  pruneExpiredWsTickets(now);
+  const ticket = crypto.randomBytes(24).toString('base64url');
+  const expiresAt = now + WS_TICKET_TTL_MS;
+  pendingWsTickets.set(ticket, { auth, expiresAt });
+  return { ticket, expiresAt };
+}
+
+function consumeWsTicket(ticket: string): AuthContext | null {
+  const clean = ticket.trim();
+  if (!clean) return null;
+  const entry = pendingWsTickets.get(clean);
+  if (!entry) return null;
+  pendingWsTickets.delete(clean);
+  if (entry.expiresAt <= Date.now()) return null;
+  // Reject if the underlying interactive session was revoked or expired
+  if (entry.auth.user.id !== 'service-api-key') {
+    const liveSession = activeSessions.get(entry.auth.token);
+    if (!liveSession || liveSession.expiresAt <= Date.now()) return null;
+  }
+  return entry.auth;
+}
+
+function resolveAuthFromUpgrade(request: http.IncomingMessage): AuthContext | null {
   const authHeader = String(request.headers.authorization || '');
   const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
-  if (bearer) return bearer;
+  if (bearer) {
+    return resolveAuthFromToken(bearer);
+  }
   try {
     const reqUrl = new URL(request.url || '/', 'http://localhost');
-    return reqUrl.searchParams.get('sessionToken') || '';
+    const wsTicket = reqUrl.searchParams.get('wsTicket') || '';
+    if (wsTicket) {
+      return consumeWsTicket(wsTicket);
+    }
   } catch {
-    return '';
+    return null;
   }
+  return null;
 }
 
 function canAccessTenant(auth: AuthContext, tenantId: string): boolean {
@@ -2423,6 +2483,12 @@ async function startServer() {
   app.get('/api/auth/me', (_req, res) => {
     const auth = getAuth(res);
     res.json({ user: auth.user, tenantScope: auth.tenantScope, expiresAt: auth.expiresAt });
+  });
+
+  app.post('/api/auth/ws-ticket', (_req, res) => {
+    const auth = getAuth(res);
+    const { ticket, expiresAt } = createWsTicket(auth);
+    res.json({ ticket, expiresAt, ttlSec: Math.round(WS_TICKET_TTL_MS / 1000) });
   });
 
   // User Management & Audit Trail (platform_admin & tenant-scoped epc_admin)
@@ -3466,6 +3532,15 @@ Provide:
         : validTenantIds.has(tenantIdRaw) && tenantIdRaw !== 'EPC-ALL'
           ? tenantIdRaw
           : 'EPC-NA';
+    const requestedSiteId = String(body.siteId || '').trim().toUpperCase().slice(0, 24);
+    const matchedSite = requestedSiteId
+      ? state.sites.find((s) => s.siteId.toUpperCase() === requestedSiteId)
+      : state.sites.find((s) => s.tenantId === tenantId) ?? state.sites[0];
+    if (matchedSite && !canAccessTenant(auth, matchedSite.tenantId)) {
+      res.status(403).json({ error: 'Cross-tenant site access denied.' });
+      return;
+    }
+    const resolvedSiteId = matchedSite?.siteId || requestedSiteId || 'UNSPECIFIED';
     const rawPriority = String(body.priority || 'standard');
     const priority: DispatchTicket['priority'] =
       rawPriority === 'urgent' || rawPriority === 'resolved_remotely' ? rawPriority : 'standard';
@@ -3474,9 +3549,9 @@ Provide:
     const hasAssignedTech = Boolean(assignedTechRaw);
     const newTicket: DispatchTicket = {
       id: `TKT-${Math.floor(9100 + Math.random() * 899)}`,
-      tenantId,
-      siteId: String(body.siteId || 'SF-1042').trim().slice(0, 24),
-      customerName: String(body.customerName || 'Walk-in Caller').trim().slice(0, 80),
+      tenantId: matchedSite?.tenantId ?? tenantId,
+      siteId: resolvedSiteId,
+      customerName: String(body.customerName || matchedSite?.customerName || 'Walk-in Caller').trim().slice(0, 80),
       phone: String(body.phone || 'On file').trim().slice(0, 32),
       faultCode: String(body.faultCode || 'MANUAL').trim().toUpperCase().slice(0, 16),
       issueSummary: String(body.issueSummary || 'Operator scheduled field check').trim().slice(0, 400),
@@ -5123,7 +5198,13 @@ ${paramLines.join('\n')}
         siteId: site.siteId,
         language: site.preferredLanguage.toUpperCase(),
         channel: 'proactive_outbound',
-        outcome: hasDispatch ? 'dispatched' : hasRecovery ? 'resolved_remotely' : 'unresolved',
+        outcome: hasDispatch ? 'dispatched' : hasRecovery ? 'simulated_recovery' : 'unresolved',
+        executionMode: 'simulated_demo',
+        recoveryStatus: hasDispatch
+          ? 'technician_required'
+          : hasRecovery
+            ? 'simulated_recovery'
+            : undefined,
         durationSec: 0,
         estimatedSavingsLabel: `Simulated demo (~${tenant.currencySymbol}${estimatedLoss} est.)`,
         summary: `[Simulated Demo — Twilio PSTN not dialed] ${reply.slice(0, 140)}`,
@@ -5284,7 +5365,7 @@ ${paramLines.join('\n')}
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
     if (urlPath === '/live') {
-      const auth = resolveAuthFromToken(extractUpgradeToken(request));
+      const auth = resolveAuthFromUpgrade(request);
       if (!auth) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
@@ -5298,7 +5379,7 @@ ${paramLines.join('\n')}
       (request as http.IncomingMessage & { solarfixAuth?: AuthContext }).solarfixAuth = auth;
       liveWss.handleUpgrade(request, socket, head, (ws) => liveWss.emit('connection', ws, request));
     } else if (urlPath === '/live-translate') {
-      const auth = resolveAuthFromToken(extractUpgradeToken(request));
+      const auth = resolveAuthFromUpgrade(request);
       if (!auth) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
@@ -5348,7 +5429,7 @@ ${paramLines.join('\n')}
         twilioWss.emit('connection', ws, request)
       );
     } else if (urlPath === '/ws/state') {
-      const auth = resolveAuthFromToken(extractUpgradeToken(request));
+      const auth = resolveAuthFromUpgrade(request);
       if (!auth) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
@@ -5702,8 +5783,14 @@ ${paramLines.join('\n')}
         sessionRecord.durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
       }
       if (sessionRecord.outcome === 'active') {
-        sessionRecord.outcome = hasRemoteResolution ? 'resolved_remotely' : 'caller_disconnected';
-        if (!hasRemoteResolution) {
+        if (hasRemoteResolution) {
+          sessionRecord.outcome =
+            sessionRecord.executionMode === 'live_oem' &&
+            sessionRecord.recoveryStatus === 'physically_verified'
+              ? 'resolved_remotely'
+              : 'simulated_recovery';
+        } else {
+          sessionRecord.outcome = 'caller_disconnected';
           sessionRecord.estimatedSavingsLabel = 'Session ended before resolution';
         }
       }
@@ -5799,7 +5886,11 @@ ${paramLines.join('\n')}
         if (hasDispatch) {
           sessionRecord.outcome = 'dispatched';
         } else if (hasRemoteResolution) {
-          sessionRecord.outcome = 'resolved_remotely';
+          sessionRecord.outcome =
+            sessionRecord.executionMode === 'live_oem' &&
+            sessionRecord.recoveryStatus === 'physically_verified'
+              ? 'resolved_remotely'
+              : 'simulated_recovery';
         } else if (
           reason === 'socket_error' ||
           reason === 'gemini_error' ||

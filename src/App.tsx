@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -53,19 +53,32 @@ import {
 } from './lib/offlineFieldStore';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { LiveCallDesk } from './components/LiveCallDesk';
-import { HumanHandoffView } from './components/HumanHandoffView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { WhatsAppChannelView } from './components/WhatsAppChannelView';
-import { FleetDispatchView } from './components/FleetDispatchView';
-import { TwilioFastApiView } from './components/TwilioFastApiView';
-import { StartupBlueprintView } from './components/StartupBlueprintView';
 import { AuthGate } from './components/AuthGate';
 import {
   apiFetch,
-  appendAuthQueryParam,
+  createWsUrlWithTicket,
   setAuthToken,
   setUnauthorizedHandler,
 } from './lib/apiAuth';
+
+const HumanHandoffView = lazy(() =>
+  import('./components/HumanHandoffView').then((m) => ({ default: m.HumanHandoffView }))
+);
+const AnalyticsView = lazy(() =>
+  import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))
+);
+const WhatsAppChannelView = lazy(() =>
+  import('./components/WhatsAppChannelView').then((m) => ({ default: m.WhatsAppChannelView }))
+);
+const FleetDispatchView = lazy(() =>
+  import('./components/FleetDispatchView').then((m) => ({ default: m.FleetDispatchView }))
+);
+const TwilioFastApiView = lazy(() =>
+  import('./components/TwilioFastApiView').then((m) => ({ default: m.TwilioFastApiView }))
+);
+const StartupBlueprintView = lazy(() =>
+  import('./components/StartupBlueprintView').then((m) => ({ default: m.StartupBlueprintView }))
+);
 import {
   AuthenticatedUser,
   AuthStatusResponse,
@@ -311,23 +324,34 @@ export default function App() {
       setSelectedTenantId(currentUser.tenantId);
     }
     void fetchState();
+    let cancelled = false;
+    let stateWs: WebSocket | null = null;
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = appendAuthQueryParam(`${wsProto}//${window.location.host}/ws/state`);
-    const stateWs = new WebSocket(wsUrl);
-    stateWs.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data) as {
-          type?: string;
-          state?: Parameters<typeof applyServerState>[0];
+    void createWsUrlWithTicket(`${wsProto}//${window.location.host}/ws/state`)
+      .then((wsUrl) => {
+        if (cancelled) return;
+        stateWs = new WebSocket(wsUrl);
+        stateWs.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data) as {
+              type?: string;
+              state?: Parameters<typeof applyServerState>[0];
+            };
+            if (msg.type === 'state_update' && msg.state) {
+              applyServerState(msg.state);
+            }
+          } catch {
+            // Ignore
+          }
         };
-        if (msg.type === 'state_update' && msg.state) {
-          applyServerState(msg.state);
-        }
-      } catch {
-        // Ignore
-      }
+      })
+      .catch(() => {
+        // Fallback: initial REST fetch already loaded state
+      });
+    return () => {
+      cancelled = true;
+      stateWs?.close();
     };
-    return () => stateWs.close();
   }, [applyServerState, currentUser, fetchState]);
 
   const handleAuthenticated = useCallback((token: string, user: AuthenticatedUser) => {
@@ -455,9 +479,9 @@ export default function App() {
           </select>
         </div>
 
-        {/* Workspace Role Switcher */}
+        {/* Workspace View Switcher (local layout preference; backend RBAC is enforced separately) */}
         <div className="space-y-1.5">
-          <span className="block px-1 text-xs font-medium text-slate-500">Workspace Role</span>
+          <span className="block px-1 text-xs font-medium text-slate-500">Workspace View</span>
           <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 border border-slate-200 rounded-lg">
             {ROLE_OPTIONS.map((role) => (
               <button
@@ -616,61 +640,69 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'handoff' && (
-            <HumanHandoffView
-              sites={sites}
-              handoffs={handoffs}
-              activeHandoffSiteId={activeHandoffSiteId}
-              onRefreshState={fetchState}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="p-8 bg-white border border-slate-200 rounded-xl text-xs text-slate-500">
+                Loading workspace view…
+              </div>
+            }
+          >
+            {activeTab === 'handoff' && (
+              <HumanHandoffView
+                sites={sites}
+                handoffs={handoffs}
+                activeHandoffSiteId={activeHandoffSiteId}
+                onRefreshState={fetchState}
+              />
+            )}
 
-          {activeTab === 'analytics' && (
-            <AnalyticsView
-              activeTenant={activeTenant}
-              initialAnalytics={analytics}
-              compliance={compliance}
-              callSessions={callSessions}
-            />
-          )}
+            {activeTab === 'analytics' && (
+              <AnalyticsView
+                activeTenant={activeTenant}
+                initialAnalytics={analytics}
+                compliance={compliance}
+                callSessions={callSessions}
+              />
+            )}
 
-          {activeTab === 'whatsapp' && (
-            <WhatsAppChannelView
-              sites={sites}
-              activeTenant={activeTenant}
-              messages={whatsappMessages}
-              onRefreshState={fetchState}
-            />
-          )}
+            {activeTab === 'whatsapp' && (
+              <WhatsAppChannelView
+                sites={sites}
+                activeTenant={activeTenant}
+                messages={whatsappMessages}
+                onRefreshState={fetchState}
+              />
+            )}
 
-          {activeTab === 'fleet' && (
-            <FleetDispatchView
-              sites={sites}
-              tickets={tickets}
-              oemConnectors={oemConnectors}
-              compliance={compliance}
-              callSessions={callSessions}
-              analytics={analytics}
-              stormSurge={stormSurge}
-              stormPriorityQueue={stormPriorityQueue}
-              predictiveRisks={predictiveRisks}
-              vanInventory={vanInventory}
-              activeTenant={activeTenant}
-              activeRole={activeRole}
-              isOnline={isOnline}
-              simulatedOffline={simulatedOffline}
-              onToggleSimulatedOffline={() => setSimulatedOffline((prev) => !prev)}
-              queuedSignOffs={queuedSignOffs}
-              syncingQueue={syncingQueue}
-              onRefreshOfflineQueue={refreshOfflineQueue}
-              onSyncOfflineQueue={handleSyncOfflineQueue}
-              onRefreshState={fetchState}
-            />
-          )}
+            {activeTab === 'fleet' && (
+              <FleetDispatchView
+                sites={sites}
+                tickets={tickets}
+                oemConnectors={oemConnectors}
+                compliance={compliance}
+                callSessions={callSessions}
+                analytics={analytics}
+                stormSurge={stormSurge}
+                stormPriorityQueue={stormPriorityQueue}
+                predictiveRisks={predictiveRisks}
+                vanInventory={vanInventory}
+                activeTenant={activeTenant}
+                activeRole={activeRole}
+                isOnline={isOnline}
+                simulatedOffline={simulatedOffline}
+                onToggleSimulatedOffline={() => setSimulatedOffline((prev) => !prev)}
+                queuedSignOffs={queuedSignOffs}
+                syncingQueue={syncingQueue}
+                onRefreshOfflineQueue={refreshOfflineQueue}
+                onSyncOfflineQueue={handleSyncOfflineQueue}
+                onRefreshState={fetchState}
+              />
+            )}
 
-          {activeTab === 'twilio-fastapi' && <TwilioFastApiView />}
+            {activeTab === 'twilio-fastapi' && <TwilioFastApiView />}
 
-          {activeTab === 'blueprint' && <StartupBlueprintView />}
+            {activeTab === 'blueprint' && <StartupBlueprintView />}
+          </Suspense>
         </main>
       </div>
 

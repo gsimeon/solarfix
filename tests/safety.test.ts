@@ -131,6 +131,12 @@ describe('SolarFix safety engine, recovery truthfulness & persistence health', (
     assert.equal(readBody.executionMode, 'simulated_demo');
     assert.equal(readBody.physicallyVerified, false);
 
+    const beforeAnalytics = (await (
+      await fetch(`${BASE_URL}/api/analytics`, {
+        headers: { Authorization: `Bearer ${API_KEY}` },
+      })
+    ).json()) as { resolvedRemotely: number; simulatedRecoveries?: number; totalSavingsUsd: number };
+
     const simRes = await fetch(`${BASE_URL}/api/tools/run-command`, {
       method: 'POST',
       headers: {
@@ -153,6 +159,28 @@ describe('SolarFix safety engine, recovery truthfulness & persistence health', (
       simBody.physicallyVerified,
       false,
       'Simulated demo commands must never claim physical verification'
+    );
+
+    const afterAnalytics = (await (
+      await fetch(`${BASE_URL}/api/analytics`, {
+        headers: { Authorization: `Bearer ${API_KEY}` },
+      })
+    ).json()) as { resolvedRemotely: number; simulatedRecoveries?: number; totalSavingsUsd: number };
+
+    assert.equal(
+      (afterAnalytics.simulatedRecoveries ?? 0),
+      (beforeAnalytics.simulatedRecoveries ?? 0) + 1,
+      'Simulated recovery must be tracked separately in simulatedRecoveries'
+    );
+    assert.equal(
+      afterAnalytics.resolvedRemotely,
+      beforeAnalytics.resolvedRemotely,
+      'Simulated recovery must not inflate resolvedRemotely'
+    );
+    assert.equal(
+      afterAnalytics.totalSavingsUsd,
+      beforeAnalytics.totalSavingsUsd,
+      'Simulated recovery must not inflate truck-roll savings'
     );
   });
 });

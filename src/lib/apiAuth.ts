@@ -20,6 +20,26 @@ export function appendAuthQueryParam(url: string): string {
 }
 
 /**
+ * Exchanges the in-memory Bearer session token for a short-lived, single-use
+ * WebSocket ticket so long-lived session tokens never appear in WS URLs.
+ */
+export async function createWsUrlWithTicket(baseWsUrl: string): Promise<string> {
+  if (!sessionToken) {
+    throw new Error('Authentication required before opening live socket.');
+  }
+  const response = await apiFetch('/api/auth/ws-ticket', { method: 'POST' });
+  if (!response.ok) {
+    throw new Error('Failed to issue WebSocket ticket.');
+  }
+  const data = (await response.json()) as { ticket?: string };
+  if (!data.ticket) {
+    throw new Error('Invalid WebSocket ticket response.');
+  }
+  const separator = baseWsUrl.includes('?') ? '&' : '?';
+  return `${baseWsUrl}${separator}wsTicket=${encodeURIComponent(data.ticket)}`;
+}
+
+/**
  * Authenticated fetch wrapper that attaches the in-memory Bearer session token
  * to same-origin /api/* requests without modifying window.fetch.
  */

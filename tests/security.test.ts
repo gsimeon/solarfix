@@ -101,6 +101,7 @@ describe('SolarFix Sprint 1 security & access control', () => {
       ['POST', '/api/reset-demo'],
       ['POST', '/api/outbound/trigger'],
       ['GET', '/api/audit-events'],
+      ['POST', '/api/auth/ws-ticket'],
     ]) {
       const res = await fetch(`${BASE_URL}${route}`, { method });
       assert.equal(res.status, 401, `${method} ${route} should require authentication`);
@@ -243,9 +244,13 @@ describe('SolarFix Sprint 1 security & access control', () => {
         headers: { Authorization: `Bearer ${euAdminToken}` },
       })
     ).json()) as {
-      sites: Array<{ tenantId: string; oemConnectorId: string }>;
+      sites: Array<{ siteId: string; tenantId: string; oemConnectorId: string }>;
       tickets: Array<{ tenantId: string }>;
       callSessions: Array<{ tenantId: string }>;
+      handoffs: Array<{ siteId: string }>;
+      whatsappMessages: Array<{ siteId: string }>;
+      stormSurge: { active: boolean; region?: string };
+      predictiveRisks: Array<{ site: { tenantId: string } }>;
       toolLogs: Array<{ tenantId?: string }>;
       oemConnectors: Array<{ id: string }>;
       vanInventory: Array<{ tenantId?: string; id: string }>;
@@ -255,9 +260,26 @@ describe('SolarFix Sprint 1 security & access control', () => {
     assert.equal(euState.users, undefined, 'Password hashes/users must never leak in /api/state');
     assert.ok(euState.sites.length > 0);
     assert.ok(euState.sites.every((s) => s.tenantId === 'EPC-EU'));
+    const euSiteIds = new Set(euState.sites.map((s) => s.siteId));
     assert.ok(euState.tickets.every((t) => t.tenantId === 'EPC-EU'));
     assert.ok(euState.callSessions.every((c) => c.tenantId === 'EPC-EU'));
     assert.ok(euState.switchboardQueue.every((q) => q.tenantId === 'EPC-EU'));
+    assert.ok(
+      euState.handoffs.every((h) => euSiteIds.has(h.siteId)),
+      'Handoffs from other tenants must never leak'
+    );
+    assert.ok(
+      euState.whatsappMessages.every((m) => euSiteIds.has(m.siteId)),
+      'WhatsApp messages from other tenants must never leak'
+    );
+    assert.ok(
+      euState.predictiveRisks.every((r) => r.site.tenantId === 'EPC-EU'),
+      'Predictive risks from other tenants must never leak'
+    );
+    assert.ok(
+      !euState.stormSurge.active || euState.stormSurge.region === 'ALL' || euState.stormSurge.region === 'EU',
+      'Active storm surge from other regions must never leak'
+    );
     assert.ok(
       euState.toolLogs.every((l) => l.tenantId === 'EPC-EU'),
       'Tool logs from other tenants must never leak'
@@ -271,6 +293,17 @@ describe('SolarFix Sprint 1 security & access control', () => {
     assert.ok(
       euState.vanInventory.every((i) => i.tenantId === 'EPC-EU'),
       'Van inventory items from other tenants must never leak'
+    );
+
+    // EU admin audit trail must never leak EPC-NA events
+    const euAuditData = (await (
+      await fetch(`${BASE_URL}/api/audit-events`, {
+        headers: { Authorization: `Bearer ${euAdminToken}` },
+      })
+    ).json()) as { events: Array<{ tenantId: string }> };
+    assert.ok(
+      euAuditData.events.every((e) => e.tenantId === 'EPC-EU'),
+      'Audit events from other tenants must never leak'
     );
 
     // Cross-tenant requests rejected with 403
@@ -376,9 +409,55 @@ describe('SolarFix Sprint 1 security & access control', () => {
     });
     assert.equal(viewerTicket.status, 403);
 
-    // Authenticated /ws/state streams tenant-scoped state only
+    // Cross-tenant ticket POST and PATCH rejected with 403
+    const euCrossTicketCreate = await fetch(`${BASE_URL}/api/tickets`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ siteId: 'SF-1042', issueSummary: 'Cross-tenant attempt' }),
+    });
+    assert.equal(euCrossTicketCreate.status, 403, 'Cross-tenant POST /api/tickets must be rejected');
+
+    const naTicketCreateRes = await fetch(`${BASE_URL}/api/tickets`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ siteId: 'SF-1042', issueSummary: 'Admin NA ticket' }),
+    });
+    assert.equal(naTicketCreateRes.status, 200);
+    const { ticket: naTicket } = (await naTicketCreateRes.json()) as { ticket: { id: string } };
+
+    const euCrossTicketPatch = await fetch(`${BASE_URL}/api/tickets/${naTicket.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ dispatchStatus: 'assigned', assignedTechnician: 'EU Tech' }),
+    });
+    assert.equal(euCrossTicketPatch.status, 403, 'Cross-tenant PATCH /api/tickets/:id must be rejected');
+
+    // Long-lived session token in WS query string must now be rejected
+    const rawQueryWs = await connectWsExpectStatus(
+      `${WS_BASE}/ws/state?sessionToken=${encodeURIComponent(euAdminToken)}`
+    );
+    assert.equal(rawQueryWs.status, 401, 'WS upgrade must reject long-lived sessionToken query param');
+
+    // Authenticated /ws/state uses a short-lived, single-use WS ticket
+    const ticketRes = await fetch(`${BASE_URL}/api/auth/ws-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${euAdminToken}` },
+    });
+    assert.equal(ticketRes.status, 200);
+    const { ticket: wsTicket } = (await ticketRes.json()) as { ticket: string };
+    assert.ok(wsTicket);
+
     const wsSites = await new Promise<Array<{ tenantId: string }>>((resolve, reject) => {
-      const ws = new WebSocket(`${WS_BASE}/ws/state?sessionToken=${encodeURIComponent(euAdminToken)}`);
+      const ws = new WebSocket(`${WS_BASE}/ws/state?wsTicket=${encodeURIComponent(wsTicket)}`);
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw.toString()) as { state: { sites: Array<{ tenantId: string }> } };
         ws.close();
@@ -388,6 +467,12 @@ describe('SolarFix Sprint 1 security & access control', () => {
     });
     assert.ok(wsSites.length > 0);
     assert.ok(wsSites.every((s) => s.tenantId === 'EPC-EU'));
+
+    // Replaying the consumed single-use ticket must be rejected with 401
+    const replayWs = await connectWsExpectStatus(
+      `${WS_BASE}/ws/state?wsTicket=${encodeURIComponent(wsTicket)}`
+    );
+    assert.equal(replayWs.status, 401, 'Replayed single-use WS ticket must be rejected');
   });
 
   it('validates Twilio webhook signatures, rejects unknown DIDs, and blocks stream token replay', async () => {

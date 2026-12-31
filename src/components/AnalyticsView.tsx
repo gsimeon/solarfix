@@ -324,6 +324,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           </p>
           <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
             {rangeMetrics.deflectionRatePct}% voice deflection ({rangeMetrics.resolvedRemotely} calls)
+            {(analytics.simulatedRecoveries ?? 0) > 0
+              ? ` · ${analytics.simulatedRecoveries} simulated demo (excluded)`
+              : ''}
           </p>
         </div>
 

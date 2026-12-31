@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { appendAuthQueryParam } from '../lib/apiAuth';
+import { createWsUrlWithTicket } from '../lib/apiAuth';
 import { LanguageCode } from '../shared/solarData';
 
 export type TranslateBridgeStatus = 'idle' | 'connecting' | 'live' | 'error';
@@ -172,11 +172,10 @@ export function useLiveTranslateBridge() {
         mediaStreamRef.current = micStream;
 
         const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(
-          appendAuthQueryParam(
-            `${wsProto}//${window.location.host}/live-translate?targetLang=${encodeURIComponent(chosenTargetLang)}&voice=Kore`
-          )
+        const wsUrl = await createWsUrlWithTicket(
+          `${wsProto}//${window.location.host}/live-translate?targetLang=${encodeURIComponent(chosenTargetLang)}&voice=Kore`
         );
+        const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
         ws.onmessage = (event) => {

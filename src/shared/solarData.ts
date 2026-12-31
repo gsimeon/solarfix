@@ -99,6 +99,8 @@ export interface DispatchTicket {
   status: 'scheduled' | 'in_triage' | 'resolved_by_voice' | 'completed';
   dispatchStatus?: DispatchLifecycleStatus;
   technicianAcknowledgedAt?: string;
+  executionMode?: 'simulated_demo' | 'live_oem';
+  recoveryStatus?: RecoveryStatus;
   assignedTechnician: string;
   scheduledWindow: string;
   warrantyCovered: boolean;
@@ -328,6 +330,7 @@ export interface OemConnector {
   apiProtocol: string;
   authMode: string;
   status: 'connected' | 'syncing' | 'attention';
+  integrationMode?: 'simulated_demo' | 'live_oem';
   managedSites: number;
   lastSyncAt: string;
   supportedCommands: string[];
@@ -396,6 +399,8 @@ export interface HistoricalFaultRatePoint {
 export interface AnalyticsSnapshot {
   totalCalls: number;
   resolvedRemotely: number;
+  simulatedRecoveries?: number;
+  savingsBasis?: 'demo_baseline' | 'estimated' | 'verified';
   dispatchedCount: number;
   escalatedCount: number;
   deflectionRatePct: number;
@@ -974,8 +979,9 @@ export const INITIAL_OEM_CONNECTORS: OemConnector[] = [
     apiProtocol: 'REST + SunSpec Modbus',
     authMode: 'OAuth 2.0 / API Key',
     status: 'connected',
+    integrationMode: 'simulated_demo',
     managedSites: 1420,
-    lastSyncAt: '1 min ago',
+    lastSyncAt: 'Simulated sample',
     supportedCommands: ['read_telemetry', 'clear_latching_fault', 'set_export_limit'],
   },
   {
@@ -984,8 +990,9 @@ export const INITIAL_OEM_CONNECTORS: OemConnector[] = [
     apiProtocol: 'REST Webhook + Envoy Local',
     authMode: 'OAuth 2.0 PKCE',
     status: 'connected',
+    integrationMode: 'simulated_demo',
     managedSites: 2180,
-    lastSyncAt: '40 secs ago',
+    lastSyncAt: 'Simulated sample',
     supportedCommands: ['read_microinverters', 'bms_status', 'gateway_reboot'],
   },
   {
@@ -994,8 +1001,9 @@ export const INITIAL_OEM_CONNECTORS: OemConnector[] = [
     apiProtocol: 'Solar API JSON v1',
     authMode: 'Partner Access Token',
     status: 'connected',
+    integrationMode: 'simulated_demo',
     managedSites: 890,
-    lastSyncAt: '30 secs ago',
+    lastSyncAt: 'Simulated sample',
     supportedCommands: ['soft_reboot', 'read_dc_strings', 'clear_latching_fault'],
   },
   {
@@ -1004,8 +1012,9 @@ export const INITIAL_OEM_CONNECTORS: OemConnector[] = [
     apiProtocol: 'ennexOS REST + VDE Telemetry',
     authMode: 'mTLS + OAuth Client',
     status: 'connected',
+    integrationMode: 'simulated_demo',
     managedSites: 640,
-    lastSyncAt: '2 mins ago',
+    lastSyncAt: 'Simulated sample',
     supportedCommands: ['read_grid_profile', 'soft_reboot', 'export_event_log'],
   },
   {
@@ -1014,8 +1023,9 @@ export const INITIAL_OEM_CONNECTORS: OemConnector[] = [
     apiProtocol: 'Northbound OpenAPI v1',
     authMode: 'Token Session + HMAC',
     status: 'connected',
+    integrationMode: 'simulated_demo',
     managedSites: 1150,
-    lastSyncAt: '1 min ago',
+    lastSyncAt: 'Simulated sample',
     supportedCommands: ['read_luna_bms', 'soft_reboot', 'read_dc_strings'],
   },
 ];

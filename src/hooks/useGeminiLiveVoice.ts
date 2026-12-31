@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CallAudioRecorder } from '../lib/callAudioRecorder';
-import { apiFetch, appendAuthQueryParam  } from '../lib/apiAuth';
+import { apiFetch, createWsUrlWithTicket } from '../lib/apiAuth';
 import { LanguageCode, ToolExecutionLog } from '../shared/solarData';
 
 export type VoiceCallStatus =
@@ -430,11 +430,10 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
         }
 
         const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(
-          appendAuthQueryParam(
-            `${wsProto}//${window.location.host}/live?voice=${encodeURIComponent(chosenVoice)}&language=${encodeURIComponent(chosenLang)}&tenantId=${encodeURIComponent(chosenTenant)}`
-          )
+        const wsUrl = await createWsUrlWithTicket(
+          `${wsProto}//${window.location.host}/live?voice=${encodeURIComponent(chosenVoice)}&language=${encodeURIComponent(chosenLang)}&tenantId=${encodeURIComponent(chosenTenant)}`
         );
+        const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
         connectTimeoutRef.current = window.setTimeout(() => {

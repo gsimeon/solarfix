@@ -906,11 +906,13 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
       {/* OEM Connectors & Global Compliance Governance */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-slate-900">
               OEM Inverter Telemetry Connectors
             </h3>
-            <span className="text-xs text-slate-500 font-mono">5 Active Adapters</span>
+            <span className="text-xs text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded font-mono">
+              {oemConnectors.length} {oemConnectors.every((c) => c.integrationMode !== 'live_oem') ? 'Simulated Demo Adapters' : 'Adapters'}
+            </span>
           </div>
 
           <div className="divide-y divide-slate-100">
@@ -920,9 +922,16 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
                 className="py-3 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3"
               >
                 <div>
-                  <p className="text-sm font-semibold text-slate-900">{c.vendor}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-slate-900">{c.vendor}</p>
+                    {c.integrationMode !== 'live_oem' && (
+                      <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                        Simulated Demo
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500 font-mono">
-                    {c.apiProtocol} · {c.managedSites.toLocaleString()} sites · Synced {c.lastSyncAt}
+                    {c.apiProtocol} · {c.managedSites.toLocaleString()} sample sites · {c.lastSyncAt}
                   </p>
                 </div>
                 <button
