@@ -40,5 +40,8 @@ jobs:
       - name: Security & access-control integration tests
         run: npm run test:security
 
+      - name: Twilio Media Streams integration tests
+        run: npm run test:twilio
+
       - name: Production build
         run: npm run build:render

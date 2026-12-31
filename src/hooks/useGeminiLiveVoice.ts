@@ -3,7 +3,14 @@ import { CallAudioRecorder } from '../lib/callAudioRecorder';
 import { apiFetch, appendAuthQueryParam  } from '../lib/apiAuth';
 import { LanguageCode, ToolExecutionLog } from '../shared/solarData';
 
-export type VoiceCallStatus = 'idle' | 'connecting' | 'live' | 'error';
+export type VoiceCallStatus =
+  | 'idle'
+  | 'connecting'
+  | 'live'
+  | 'interrupted'
+  | 'reconnecting'
+  | 'ended'
+  | 'error';
 
 export interface TranscriptTurn {
   id: string;
@@ -67,6 +74,15 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const isMutedRef = useRef(false);
   const timerRef = useRef<number | null>(null);
+  const connectTimeoutRef = useRef<number | null>(null);
+  const interruptTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const isEndingRef = useRef(false);
+  const isReadyRef = useRef(false);
+  const activeCallOptsRef = useRef<{ voice: string; language: LanguageCode; tenantId: string } | null>(
+    null
+  );
   const onStateDirtyRef = useRef(onStateDirty);
   const recorderRef = useRef<CallAudioRecorder>(new CallAudioRecorder());
   const callIdRef = useRef<string | null>(null);
@@ -262,10 +278,22 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
     []
   );
 
-  const cleanupResources = useCallback(() => {
+  const cleanupResources = useCallback((opts?: { preserveReconnectTimer?: boolean }) => {
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+    if (connectTimeoutRef.current) {
+      window.clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+    if (interruptTimerRef.current) {
+      window.clearTimeout(interruptTimerRef.current);
+      interruptTimerRef.current = null;
+    }
+    if (!opts?.preserveReconnectTimer && reconnectTimerRef.current) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
     }
     stopAllPlayback();
     stopCamera();
@@ -288,9 +316,18 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
       outputCtxRef.current = null;
     }
     if (wsRef.current) {
-      wsRef.current.close();
+      const existingWs = wsRef.current;
       wsRef.current = null;
+      existingWs.onclose = null;
+      existingWs.onerror = null;
+      existingWs.onmessage = null;
+      try {
+        existingWs.close();
+      } catch {
+        // Ignore
+      }
     }
+    isReadyRef.current = false;
     setAudioLevel(0);
   }, [stopAllPlayback, stopCamera]);
 
@@ -332,24 +369,46 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
   }, []);
 
   const endCall = useCallback(() => {
+    isEndingRef.current = true;
+    reconnectAttemptRef.current = 0;
+    activeCallOptsRef.current = null;
     void uploadRecordingIfAny();
     cleanupResources();
-    setStatus('idle');
+    setErrorMessage(null);
+    setStatus('ended');
   }, [cleanupResources, uploadRecordingIfAny]);
 
   const startCall = useCallback(
-    async (opts?: { voice?: string; language?: LanguageCode; tenantId?: string }) => {
+    async (opts?: {
+      voice?: string;
+      language?: LanguageCode;
+      tenantId?: string;
+      isReconnect?: boolean;
+    }) => {
       const chosenVoice = opts?.voice || voiceName;
       const chosenLang = opts?.language || language;
       const chosenTenant = opts?.tenantId || 'EPC-ALL';
+      const isReconnect = Boolean(opts?.isReconnect);
 
-      cleanupResources();
-      callIdRef.current = null;
-      hasUploadedRef.current = false;
-      setErrorMessage(null);
-      setStatus('connecting');
-      setDurationSec(0);
-      setTranscript([]);
+      cleanupResources({ preserveReconnectTimer: isReconnect });
+      isEndingRef.current = false;
+      isReadyRef.current = false;
+      activeCallOptsRef.current = {
+        voice: chosenVoice,
+        language: chosenLang,
+        tenantId: chosenTenant,
+      };
+      if (!isReconnect) {
+        reconnectAttemptRef.current = 0;
+        callIdRef.current = null;
+        hasUploadedRef.current = false;
+        setErrorMessage(null);
+        setDurationSec(0);
+        setTranscript([]);
+        setStatus('connecting');
+      } else {
+        setStatus('reconnecting');
+      }
 
       try {
         const inputCtx = new AudioContext({ sampleRate: 16000 });
@@ -378,8 +437,26 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
         );
         wsRef.current = ws;
 
+        connectTimeoutRef.current = window.setTimeout(() => {
+          if (wsRef.current === ws && !isReadyRef.current) {
+            setErrorMessage('Voice connection timed out. Please retry.');
+            setStatus('error');
+            cleanupResources();
+          }
+        }, 15_000);
+
+        const markResumedLive = () => {
+          if (interruptTimerRef.current) {
+            window.clearTimeout(interruptTimerRef.current);
+            interruptTimerRef.current = null;
+          }
+          if (isReadyRef.current && !isEndingRef.current) {
+            setStatus('live');
+          }
+        };
+
         ws.onmessage = (event) => {
-          const msg = JSON.parse(event.data) as {
+          let msg: {
             ready?: boolean;
             callId?: string;
             audio?: string;
@@ -390,12 +467,29 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
             error?: string;
             sessionClosed?: boolean;
           };
+          try {
+            msg = JSON.parse(event.data) as typeof msg;
+          } catch {
+            return;
+          }
 
           if (msg.ready) {
+            if (connectTimeoutRef.current) {
+              window.clearTimeout(connectTimeoutRef.current);
+              connectTimeoutRef.current = null;
+            }
+            isReadyRef.current = true;
+            reconnectAttemptRef.current = 0;
             callIdRef.current = msg.callId || null;
             hasUploadedRef.current = false;
             recorderRef.current.start();
+            setErrorMessage((prev) =>
+              prev && prev.startsWith('Microphone access unavailable') ? prev : null
+            );
             setStatus('live');
+            if (timerRef.current) {
+              window.clearInterval(timerRef.current);
+            }
             timerRef.current = window.setInterval(() => {
               setDurationSec((d) => d + 1);
             }, 1000);
@@ -426,10 +520,29 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
             }
           }
 
-          if (msg.audio) playAudioChunk(msg.audio);
-          if (msg.interrupted) stopAllPlayback();
+          if (msg.interrupted) {
+            stopAllPlayback();
+            if (isReadyRef.current && !isEndingRef.current) {
+              setStatus('interrupted');
+              if (interruptTimerRef.current) {
+                window.clearTimeout(interruptTimerRef.current);
+              }
+              interruptTimerRef.current = window.setTimeout(() => {
+                if (isReadyRef.current && !isEndingRef.current) {
+                  setStatus('live');
+                }
+              }, 1200);
+            }
+          }
+          if (msg.audio) {
+            markResumedLive();
+            playAudioChunk(msg.audio);
+          }
           if (msg.inputTranscript) appendTranscriptChunk('caller', msg.inputTranscript);
-          if (msg.outputTranscript) appendTranscriptChunk('agent', msg.outputTranscript);
+          if (msg.outputTranscript) {
+            markResumedLive();
+            appendTranscriptChunk('agent', msg.outputTranscript);
+          }
           if (msg.toolEvent) {
             const toolLog = msg.toolEvent;
             setTranscript((prev) => [
@@ -445,21 +558,62 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
             onStateDirtyRef.current?.();
           }
           if (msg.error) {
+            isEndingRef.current = true;
             setErrorMessage(msg.error);
             setStatus('error');
             cleanupResources();
           }
           if (msg.sessionClosed) {
+            isEndingRef.current = true;
             void uploadRecordingIfAny();
-            setStatus('idle');
+            setStatus('ended');
             cleanupResources();
           }
         };
 
         ws.onerror = () => {
-          setErrorMessage('WebSocket connection to SolarFix Live failed.');
-          setStatus('error');
+          if (wsRef.current !== ws || isEndingRef.current) return;
+          setErrorMessage('WebSocket connection to SolarFix Live interrupted.');
+        };
+
+        ws.onclose = (closeEvent) => {
+          if (wsRef.current !== ws) return;
+          const wasReady = isReadyRef.current;
           cleanupResources();
+
+          if (isEndingRef.current) {
+            setStatus('ended');
+            return;
+          }
+
+          // Auth failure, policy violation, or explicit server error should not loop
+          if (closeEvent.code === 1008 || closeEvent.code === 1011 || !wasReady) {
+            setErrorMessage(
+              closeEvent.reason ||
+                (closeEvent.code === 1008
+                  ? 'Session unauthorized — please sign in again.'
+                  : 'Unable to establish live voice session.')
+            );
+            setStatus('error');
+            return;
+          }
+
+          // Unexpected drop after establishing live audio -> bounded auto-reconnect (max 2)
+          const savedOpts = activeCallOptsRef.current;
+          if (savedOpts && reconnectAttemptRef.current < 2) {
+            reconnectAttemptRef.current += 1;
+            const attempt = reconnectAttemptRef.current;
+            setErrorMessage(`Connection dropped — reconnecting (attempt ${attempt} of 2)…`);
+            setStatus('reconnecting');
+            reconnectTimerRef.current = window.setTimeout(() => {
+              void startCall({ ...savedOpts, isReconnect: true });
+            }, 900 * attempt);
+            return;
+          }
+
+          void uploadRecordingIfAny();
+          setErrorMessage('Live call disconnected after connection retries.');
+          setStatus('error');
         };
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Unable to start voice session.');

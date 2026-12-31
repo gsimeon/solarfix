@@ -149,8 +149,12 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
   const availableSites = tenantSites.length > 0 ? tenantSites : sites;
   const activeSite =
     availableSites.find((s) => s.siteId === selectedSiteId) ?? availableSites[0];
-  const isLive = voiceState.status === 'live';
-  const isConnecting = voiceState.status === 'connecting';
+  const isInterrupted = voiceState.status === 'interrupted';
+  const isReconnecting = voiceState.status === 'reconnecting';
+  const isEnded = voiceState.status === 'ended';
+  const isError = voiceState.status === 'error';
+  const isLive = voiceState.status === 'live' || isInterrupted;
+  const isConnecting = voiceState.status === 'connecting' || isReconnecting;
   const selectedSession =
     selectedRecordingId
       ? callSessions.find((c) => c.id === selectedRecordingId) ?? null
@@ -541,12 +545,56 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                 <span>{activeTenant.name}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono">{activeTenant.gridStandard}</span>
-                {isLive && (
+                {voiceState.status === 'connecting' && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium">
+                      <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                      Connecting…
+                    </span>
+                  </>
+                )}
+                {voiceState.status === 'reconnecting' && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium">
+                      <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
+                      Reconnecting…
+                    </span>
+                  </>
+                )}
+                {voiceState.status === 'live' && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
                       <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
                       Live {formatDuration(voiceState.durationSec)}
+                    </span>
+                  </>
+                )}
+                {isInterrupted && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium">
+                      <span className="w-2 h-2 rounded-full bg-amber-500" />
+                      Interrupted · Listening {formatDuration(voiceState.durationSec)}
+                    </span>
+                  </>
+                )}
+                {isEnded && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
+                      Call Ended · {formatDuration(voiceState.durationSec)}
+                    </span>
+                  </>
+                )}
+                {isError && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1.5 text-red-700 font-medium">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Connection Failed
                     </span>
                   </>
                 )}
@@ -590,20 +638,22 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                 ))}
               </select>
 
-              {isLive ? (
+              {isLive || isReconnecting ? (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => voiceState.setIsMuted(!voiceState.isMuted)}
-                    className={`h-10 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                      voiceState.isMuted
-                        ? 'bg-amber-50 border-amber-300 text-amber-800'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    {voiceState.isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                    {voiceState.isMuted ? 'Unmute' : 'Mute'}
-                  </button>
+                  {isLive && (
+                    <button
+                      type="button"
+                      onClick={() => voiceState.setIsMuted(!voiceState.isMuted)}
+                      className={`h-10 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                        voiceState.isMuted
+                          ? 'bg-amber-50 border-amber-300 text-amber-800'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {voiceState.isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                      {voiceState.isMuted ? 'Unmute' : 'Mute'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={voiceState.endCall}
@@ -627,7 +677,13 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                   className="h-10 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
                 >
                   <Phone className="w-4 h-4" />
-                  {isConnecting ? 'Connecting…' : 'Start Live Call'}
+                  {isConnecting
+                    ? 'Connecting…'
+                    : isError
+                      ? 'Retry Call'
+                      : isEnded
+                        ? 'Start New Call'
+                        : 'Start Live Call'}
                 </button>
               )}
             </div>
@@ -641,17 +697,31 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
               </div>
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-white truncate flex items-center gap-2">
-                  {isLive ? (
+                  {voiceState.status === 'connecting' ? (
+                    <span className="text-amber-300">Establishing live Gemini voice session…</span>
+                  ) : isReconnecting ? (
+                    <span className="text-amber-300">Connection interrupted — attempting automatic recovery…</span>
+                  ) : isLive ? (
                     <>
                       <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-red-400 tabular-nums shrink-0">
                         <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
                         REC {formatDuration(voiceState.durationSec)}
                       </span>
                       <span className="text-slate-500">·</span>
-                      <span className="truncate">Bidirectional Audio + 1 FPS Vision Stream Ready</span>
+                      <span className="truncate">
+                        {isInterrupted
+                          ? 'Caller interrupted — clearing audio buffer & listening'
+                          : 'Bidirectional Audio + 1 FPS Vision Stream Ready'}
+                      </span>
                     </>
                   ) : voiceState.isUploadingRecording ? (
                     <span>Saving dual-speaker call recording…</span>
+                  ) : isError ? (
+                    <span className="text-red-300">Live voice session failed — ready to retry</span>
+                  ) : isEnded ? (
+                    <span className="text-slate-200">
+                      Call ended ({formatDuration(voiceState.durationSec)}) — transcript preserved below
+                    </span>
                   ) : (
                     `DID ${activeTenant.twilioDidNumber} · Consent: ${
                       compliance.announceRecordingConsent ? 'Enforced' : 'Off'

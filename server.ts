@@ -1556,34 +1556,104 @@ function sanitizeHostHeader(raw: string | string[] | undefined, fallback = 'loca
   return candidate;
 }
 
+function getPublicProto(
+  forwardedProtoHeader: string | string[] | undefined,
+  host: string,
+  fallbackProtocol = 'https'
+): 'http' | 'https' {
+  const firstHeader = Array.isArray(forwardedProtoHeader)
+    ? forwardedProtoHeader[0]
+    : forwardedProtoHeader;
+  const rawProto = String(firstHeader || fallbackProtocol)
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const isLocalHost =
+    host.startsWith('localhost') ||
+    host.startsWith('127.0.0.1') ||
+    host.startsWith('[::1]');
+  if (rawProto === 'http' && !host.includes('run.app') && (isLocalHost || process.env.NODE_ENV !== 'production')) {
+    return 'http';
+  }
+  if (rawProto === 'https' || rawProto === 'wss') {
+    return 'https';
+  }
+  if (isLocalHost && !firstHeader && process.env.NODE_ENV !== 'production') {
+    return 'http';
+  }
+  return 'https';
+}
+
+function getPublicWsProto(
+  forwardedProtoHeader: string | string[] | undefined,
+  host: string
+): 'ws' | 'wss' {
+  const isLocalLoopback =
+    host.startsWith('127.0.0.1') || host.startsWith('localhost') || host.startsWith('[::1]');
+  const firstHeader = Array.isArray(forwardedProtoHeader)
+    ? forwardedProtoHeader[0]
+    : forwardedProtoHeader;
+  const rawProto = String(firstHeader || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (host.includes('run.app')) return 'wss';
+  if (rawProto === 'https' || rawProto === 'wss') return 'wss';
+  if (rawProto === 'http' || rawProto === 'ws') return 'ws';
+  if (isLocalLoopback) return 'ws';
+  return 'wss';
+}
+
+function computeTwilioSignature(
+  fullUrl: string,
+  params: Record<string, unknown>,
+  token: string
+): string {
+  let payload = fullUrl;
+  for (const key of Object.keys(params).sort()) {
+    payload += `${key}${String(params[key] ?? '')}`;
+  }
+  return crypto.createHmac('sha1', token).update(payload, 'utf8').digest('base64');
+}
+
 function isTwilioVerificationEnforced(): boolean {
+  if (process.env.NODE_ENV === 'production') return true;
   const flag = (process.env.TWILIO_VERIFY_SIGNATURE || '').trim().toLowerCase();
   if (flag === '1' || flag === 'true' || flag === 'yes') return true;
   return Boolean((process.env.TWILIO_AUTH_TOKEN || '').trim());
 }
 
-function verifyTwilioRequestSignature(req: express.Request): boolean {
+function verifyTwilioUrlSignature(
+  fullUrl: string,
+  params: Record<string, unknown>,
+  signatureHeader: string | string[] | undefined
+): boolean {
   if (!isTwilioVerificationEnforced()) return true;
   const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  const signature = String(req.headers['x-twilio-signature'] || '').trim();
+  const rawSig = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
+  const signature = String(rawSig || '').trim();
   if (!token || !signature) return false;
-  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+  const expected = computeTwilioSignature(fullUrl, params, token);
+  return safeEqualStrings(signature, expected);
+}
+
+function verifyTwilioRequestSignature(req: express.Request): boolean {
+  if (!isTwilioVerificationEnforced()) return true;
   const host = sanitizeHostHeader(req.headers['x-forwarded-host'] || req.headers.host);
+  const proto = getPublicProto(req.headers['x-forwarded-proto'], host, req.protocol || 'https');
   const fullUrl = `${proto}://${host}${req.originalUrl || req.path}`;
-  let payload = fullUrl;
   const body = (req.body ?? {}) as Record<string, unknown>;
-  for (const key of Object.keys(body).sort()) {
-    payload += `${key}${String(body[key] ?? '')}`;
-  }
-  const expected = crypto.createHmac('sha1', token).update(payload, 'utf8').digest('base64');
-  const sigBuf = Buffer.from(signature, 'utf8');
-  const expBuf = Buffer.from(expected, 'utf8');
-  if (sigBuf.length !== expBuf.length) return false;
-  return crypto.timingSafeEqual(sigBuf, expBuf);
+  return verifyTwilioUrlSignature(fullUrl, body, req.headers['x-twilio-signature']);
+}
+
+function verifyTwilioWsUpgradeSignature(request: http.IncomingMessage): boolean {
+  if (!isTwilioVerificationEnforced()) return true;
+  const host = sanitizeHostHeader(request.headers['x-forwarded-host'] || request.headers.host);
+  const wsProto = getPublicWsProto(request.headers['x-forwarded-proto'], host);
+  const rawUrl = String(request.url || '/twilio/media-stream');
+  const parsed = new URL(rawUrl, 'http://localhost');
+  const fullWsUrl = `${wsProto}://${host}${parsed.pathname}${parsed.search}`;
+  return verifyTwilioUrlSignature(fullWsUrl, {}, request.headers['x-twilio-signature']);
 }
 
 const VALID_TENANT_IDS = new Set(EPC_TENANTS.map((t) => t.tenantId));
@@ -1733,7 +1803,16 @@ function pruneExpiredStreamJtis(now: number): void {
   }
 }
 
-function createTwilioStreamToken(tenantId: string, callSid = ''): string {
+const TWILIO_STREAM_TOKEN_TTL_MS = 2 * 60 * 1000;
+const TWILIO_START_TIMEOUT_MS = 10_000;
+const TWILIO_HEARTBEAT_INTERVAL_MS = 30_000;
+const TWILIO_MAX_BUFFERED_MEDIA_FRAMES = 50;
+
+function createTwilioStreamToken(
+  tenantId: string,
+  callSid = '',
+  ttlMs = TWILIO_STREAM_TOKEN_TTL_MS
+): string {
   const jti = crypto.randomUUID();
   const streamId = `STR-${crypto.randomBytes(6).toString('hex')}`;
   const payload = Buffer.from(
@@ -1742,7 +1821,7 @@ function createTwilioStreamToken(tenantId: string, callSid = ''): string {
       streamId,
       tenantId,
       callSid: callSid.slice(0, 64),
-      exp: Date.now() + 10 * 60 * 1000,
+      exp: Date.now() + ttlMs,
     }),
     'utf8'
   ).toString('base64url');
@@ -2004,7 +2083,9 @@ async function startServer() {
   const configuredApiKey = (process.env.SOLARFIX_API_KEY || '').trim();
   if (process.env.NODE_ENV === 'production') {
     if (!(process.env.TWILIO_AUTH_TOKEN || '').trim()) {
-      console.warn('[SolarFix] TWILIO_AUTH_TOKEN is unset; Twilio webhook HMAC checks are skipped.');
+      console.error(
+        '[SolarFix] TWILIO_AUTH_TOKEN is unset in production; Twilio webhooks and Media Streams will fail closed (HTTP 403).'
+      );
     }
   }
   const publicApiPaths = new Set([
@@ -3880,17 +3961,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     });
   });
 
-  // Real Twilio Voice Webhook -> Strict DID lookup, signed stream token & TwiML Stream
+  // Real Twilio Voice Webhook -> Strict DID lookup, signed stream token & TwiML <Parameter>
   app.post('/api/twilio/voice', (req, res) => {
     if (!verifyTwilioRequestSignature(req)) {
       res.status(403).type('text/plain').send('Invalid Twilio webhook signature.');
       return;
     }
     const host = sanitizeHostHeader(req.headers['x-forwarded-host'] || req.headers.host, 'localhost:3000');
-    const proto =
-      req.headers['x-forwarded-proto'] === 'http' && !host.includes('run.app')
-        ? 'ws'
-        : 'wss';
+    const wsProto = getPublicWsProto(req.headers['x-forwarded-proto'], host);
     const calledDid = String(req.body?.To || '').trim();
     const calledDigits = normalizePhoneDigits(calledDid);
     const configuredFromDigits = normalizePhoneDigits(process.env.TWILIO_PHONE_NUMBER);
@@ -3924,15 +4002,30 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       return;
     }
 
-    const callSid = String(req.body?.CallSid || '').slice(0, 64);
+    const callSid = String(req.body?.CallSid || '').trim().slice(0, 64);
+    const outboundSiteId =
+      typeof req.query.outboundSiteId === 'string' &&
+      /^[A-Za-z0-9_-]{1,32}$/.test(req.query.outboundSiteId)
+        ? req.query.outboundSiteId
+        : '';
     const streamToken = createTwilioStreamToken(matchedTenant.tenantId, callSid);
-    const streamUrl = escapeXml(
-      `${proto}://${host}/twilio/media-stream?tenantId=${encodeURIComponent(matchedTenant.tenantId)}&token=${encodeURIComponent(streamToken)}`
-    );
+    const streamUrl = escapeXml(`${wsProto}://${host}/twilio/media-stream`);
+    const paramLines = [
+      `      <Parameter name="tenantId" value="${escapeXml(matchedTenant.tenantId)}" />`,
+      `      <Parameter name="streamToken" value="${escapeXml(streamToken)}" />`,
+    ];
+    if (callSid) {
+      paramLines.push(`      <Parameter name="callSid" value="${escapeXml(callSid)}" />`);
+    }
+    if (outboundSiteId) {
+      paramLines.push(`      <Parameter name="siteId" value="${escapeXml(outboundSiteId)}" />`);
+    }
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
-    <Stream url="${streamUrl}" />
+    <Stream url="${streamUrl}">
+${paramLines.join('\n')}
+    </Stream>
   </Connect>
 </Response>`;
     res.type('text/xml').send(twiml);
@@ -5023,34 +5116,21 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         socket.destroy();
         return;
       }
-      const reqUrl = new URL(request.url || '/twilio/media-stream', 'http://localhost');
-      const verifiedToken = verifyTwilioStreamToken(reqUrl.searchParams.get('token'), {
-        consume: false,
-      });
-      const queryTenant = reqUrl.searchParams.get('tenantId') || '';
-      if (!verifiedToken || (queryTenant && verifiedToken.tenantId !== queryTenant)) {
+      if (!verifyTwilioWsUpgradeSignature(request)) {
         recordAuditEvent({
           actorId: 'twilio',
           actorEmail: 'twilio-media-stream',
           actorRole: 'twilio',
-          tenantId: queryTenant || 'EPC-ALL',
-          action: 'twilio_stream_upgrade',
+          tenantId: 'EPC-ALL',
+          action: 'twilio_stream_signature_denied',
           target: '/twilio/media-stream',
           status: 'denied',
-          detail: !verifiedToken
-            ? 'Rejected: missing, invalid, expired, or replayed stream token.'
-            : 'Rejected: tenant mismatch between query and signed stream token.',
+          detail: 'Rejected: missing or invalid X-Twilio-Signature on WebSocket handshake.',
         });
-        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
-      consumeTwilioStreamJti(verifiedToken.jti);
-      (
-        request as http.IncomingMessage & {
-          verifiedTwilioToken?: { tenantId: string; callSid: string; jti: string; streamId: string };
-        }
-      ).verifiedTwilioToken = verifiedToken;
       twilioWss.handleUpgrade(request, socket, head, (ws) =>
         twilioWss.emit('connection', ws, request)
       );
@@ -5402,181 +5482,411 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   // ============================================================================
   // Twilio Media Streams (PSTN 8kHz μ-law) <-> Gemini Live API Bridge
   // ============================================================================
-  twilioWss.on('connection', async (twilioWs, request) => {
-    if (!process.env.GEMINI_API_KEY) {
-      twilioWs.close();
-      return;
-    }
-
-    const verifiedToken =
-      (
-        request as http.IncomingMessage & {
-          verifiedTwilioToken?: { tenantId: string; callSid: string; jti: string; streamId: string };
-        }
-      ).verifiedTwilioToken ?? null;
-    if (!verifiedToken) {
-      twilioWs.close(1008, 'Unauthorized stream token');
-      return;
-    }
-    const tenantId = verifiedToken.tenantId;
-    let streamSid = '';
-    const callId = verifiedToken.callSid || `PSTN-${Math.floor(100 + Math.random() * 899)}`;
-    const startedMs = Date.now();
-    let hasRemoteResolution = false;
-    const existingSession = verifiedToken.callSid
-      ? state.callSessions.find(
-          (c) => c.id === verifiedToken.callSid || c.twilioCallSid === verifiedToken.callSid
-        )
-      : undefined;
-    const sessionRecord: CallSessionRecord = existingSession ?? {
-      id: callId,
-      twilioCallSid: verifiedToken.callSid || undefined,
-      providerMode: 'twilio_live',
-      tenantId,
-      startedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-      callerName: 'Twilio PSTN Caller',
-      siteId: 'Pending',
-      language: 'AUTO',
-      channel: 'twilio_pstn',
-      outcome: 'active',
-      durationSec: 0,
-      estimatedSavingsLabel: 'Active PSTN call',
-      summary: 'Active Twilio PSTN Media Stream call.',
-    };
-    if (!existingSession) {
-      state.callSessions = [sessionRecord, ...state.callSessions];
-    }
-    broadcastState();
-
-    let geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
-    try {
-      geminiSession = await liveAi.live.connect({
-        model: 'gemini-4-live',
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } } },
-          systemInstruction: buildSystemInstruction('auto', tenantId),
-          tools: [{ functionDeclarations: solarToolDeclarations }],
-        },
-        callbacks: {
-          onmessage: async (message: LiveServerMessage) => {
-            const content = message.serverContent;
-            if (content?.interrupted && streamSid && twilioWs.readyState === WebSocket.OPEN) {
-              twilioWs.send(JSON.stringify({ event: 'clear', streamSid }));
-            }
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data && streamSid && twilioWs.readyState === WebSocket.OPEN) {
-                const payload = geminiPcm24kToTwilioMulaw8kBase64(part.inlineData.data);
-                twilioWs.send(JSON.stringify({ event: 'media', streamSid, media: { payload } }));
-              }
-            }
-            if (message.toolCall?.functionCalls?.length) {
-              const functionResponses = [];
-              for (const call of message.toolCall.functionCalls) {
-                const args = (call.args ?? {}) as Record<string, unknown>;
-                const { result, log } = await executeSolarTool(
-                  call.name ?? 'unknown',
-                  args,
-                  'twilio_pstn',
-                  tenantId
-                );
-                if (call.name === 'lookup_site_telemetry' && (result as { found?: boolean }).found) {
-                  const foundSite = (result as { site: SolarSite }).site;
-                  sessionRecord.callerName = foundSite.customerName;
-                  sessionRecord.siteId = foundSite.siteId;
-                  sessionRecord.language = foundSite.preferredLanguage.toUpperCase();
-                }
-                if (call.name === 'schedule_technician_dispatch' && (result as { ok?: boolean }).ok) {
-                  sessionRecord.outcome = 'dispatched';
-                  sessionRecord.summary = log.resultSummary;
-                } else if (
-                  call.name === 'run_remote_inverter_command' &&
-                  (result as { ok?: boolean }).ok &&
-                  args.command !== 'read_dc_string_balance'
-                ) {
-                  hasRemoteResolution = true;
-                  sessionRecord.outcome = 'resolved_remotely';
-                  sessionRecord.estimatedSavingsLabel = '$240 truck roll avoided';
-                  sessionRecord.summary = log.resultSummary;
-                }
-                functionResponses.push({ id: call.id, name: call.name, response: result });
-              }
-              geminiSession?.sendToolResponse({ functionResponses });
-            }
-          },
-        },
-      });
-    } catch (err) {
-      sessionRecord.outcome = 'technical_failure';
-      sessionRecord.estimatedSavingsLabel = 'Gemini Live connection failed';
-      sessionRecord.summary = safeErrorMessage(err, 'Failed to connect Twilio stream to Gemini Live.');
-      broadcastState();
-      twilioWs.close();
-      return;
-    }
-
-    twilioWs.on('message', (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString()) as {
-          event: string;
-          start?: { streamSid: string; callSid?: string };
-          media?: { payload: string };
-        };
-        if (msg.event === 'start' && msg.start) {
-          const startCallSid = String(msg.start.callSid || '').trim();
-          if (verifiedToken.callSid && startCallSid && startCallSid !== verifiedToken.callSid) {
-            recordAuditEvent({
-              actorId: 'twilio',
-              actorEmail: 'twilio-media-stream',
-              actorRole: 'twilio',
-              tenantId,
-              action: 'twilio_callsid_mismatch',
-              target: verifiedToken.streamId || callId,
-              status: 'denied',
-              detail: 'Rejected Twilio start event: CallSid does not match signed stream token.',
-            });
-            sessionRecord.outcome = 'technical_failure';
-            sessionRecord.summary = 'Stream rejected due to CallSid mismatch.';
-            broadcastState();
-            twilioWs.close(1008, 'CallSid mismatch');
-            return;
-          }
-          streamSid = msg.start.streamSid;
-          if (startCallSid && !sessionRecord.twilioCallSid) {
-            sessionRecord.twilioCallSid = startCallSid;
-          }
-          geminiSession?.sendRealtimeInput({
-            text: 'A caller just connected on the phone line. Greet them per policy and ask for their name or site ID.',
-          });
-        } else if (msg.event === 'media' && msg.media?.payload) {
-          const pcm16kBase64 = twilioMulaw8kToGeminiPcm16kBase64(msg.media.payload);
-          geminiSession?.sendRealtimeInput({
-            audio: { data: pcm16kBase64, mimeType: 'audio/pcm;rate=16000' },
-          });
-        } else if (msg.event === 'stop') {
-          twilioWs.close();
-        }
-      } catch {
-        // Ignore
+  const twilioHeartbeat = setInterval(() => {
+    for (const client of twilioWss.clients) {
+      const tracked = client as WebSocket & { isAlive?: boolean };
+      if (tracked.isAlive === false) {
+        tracked.terminate();
+        continue;
       }
+      tracked.isAlive = false;
+      try {
+        tracked.ping();
+      } catch {
+        tracked.terminate();
+      }
+    }
+  }, TWILIO_HEARTBEAT_INTERVAL_MS);
+  twilioHeartbeat.unref();
+
+  twilioWss.on('connection', (twilioWs) => {
+    const trackedWs = twilioWs as WebSocket & { isAlive?: boolean };
+    trackedWs.isAlive = true;
+    trackedWs.on('pong', () => {
+      trackedWs.isAlive = true;
     });
 
-    twilioWs.on('close', () => {
+    type StreamPhase = 'awaiting_start' | 'connecting_ai' | 'active' | 'closed';
+    let phase: StreamPhase = 'awaiting_start';
+    let verifiedToken: { tenantId: string; callSid: string; jti: string; streamId: string } | null =
+      null;
+    let tenantId = 'EPC-ALL';
+    let streamSid = '';
+    let sessionRecord: CallSessionRecord | null = null;
+    let geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let hasRemoteResolution = false;
+    let hasDispatch = false;
+    let finalized = false;
+    let startedMs = Date.now();
+    const bufferedMediaFrames: string[] = [];
+
+    const startTimeout = setTimeout(() => {
+      if (phase === 'awaiting_start') {
+        recordAuditEvent({
+          actorId: 'twilio',
+          actorEmail: 'twilio-media-stream',
+          actorRole: 'twilio',
+          tenantId: 'EPC-ALL',
+          action: 'twilio_stream_start_timeout',
+          target: '/twilio/media-stream',
+          status: 'denied',
+          detail: 'Closed unauthenticated Twilio stream: missing start event within timeout.',
+        });
+        phase = 'closed';
+        twilioWs.close(1008, 'Start handshake timeout');
+      }
+    }, TWILIO_START_TIMEOUT_MS);
+    startTimeout.unref();
+
+    const finalizeCallSession = (
+      reason: 'twilio_stop' | 'socket_close' | 'socket_error' | 'gemini_error' | 'gemini_closed' | 'missing_api_key',
+      errorDetail?: string
+    ) => {
+      if (finalized) return;
+      finalized = true;
+      phase = 'closed';
+      clearTimeout(startTimeout);
+
+      try {
+        geminiSession?.close();
+      } catch {
+        // Ignore close errors
+      }
+      geminiSession = null;
+
+      if (!sessionRecord) return;
       if (sessionRecord.durationSec === 0) {
         sessionRecord.durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
       }
       if (sessionRecord.outcome === 'active') {
-        sessionRecord.outcome = hasRemoteResolution ? 'resolved_remotely' : 'caller_disconnected';
-        if (!hasRemoteResolution) {
+        if (hasDispatch) {
+          sessionRecord.outcome = 'dispatched';
+        } else if (hasRemoteResolution) {
+          sessionRecord.outcome = 'resolved_remotely';
+        } else if (
+          reason === 'socket_error' ||
+          reason === 'gemini_error' ||
+          reason === 'gemini_closed' ||
+          reason === 'missing_api_key'
+        ) {
+          sessionRecord.outcome = 'technical_failure';
+          sessionRecord.estimatedSavingsLabel = 'Call failed before completion';
+          if (errorDetail) {
+            sessionRecord.summary = errorDetail;
+          }
+        } else {
+          sessionRecord.outcome = 'caller_disconnected';
           sessionRecord.estimatedSavingsLabel = 'Caller disconnected before resolution';
+          sessionRecord.summary =
+            reason === 'twilio_stop'
+              ? 'Twilio Media Stream stopped before remote resolution.'
+              : 'Caller disconnected before remote resolution.';
         }
       }
       broadcastState();
-      try {
-        geminiSession?.close();
-      } catch {
-        // Ignore
+    };
+
+    const connectGeminiBridge = async (
+      tokenInfo: { tenantId: string; callSid: string; jti: string; streamId: string },
+      startCallSid: string,
+      hintSiteId: string
+    ) => {
+      phase = 'connecting_ai';
+      tenantId = tokenInfo.tenantId;
+      startedMs = Date.now();
+      const effectiveCallSid = startCallSid || tokenInfo.callSid;
+      const callId = effectiveCallSid || `PSTN-${Math.floor(100 + Math.random() * 899)}`;
+      const existingSession = effectiveCallSid
+        ? state.callSessions.find(
+            (c) => c.id === effectiveCallSid || c.twilioCallSid === effectiveCallSid
+          )
+        : undefined;
+      const hintedSite = hintSiteId
+        ? state.sites.find((s) => s.siteId === hintSiteId && s.tenantId === tenantId)
+        : undefined;
+
+      sessionRecord = existingSession ?? {
+        id: callId,
+        twilioCallSid: effectiveCallSid || undefined,
+        providerMode: 'twilio_live',
+        tenantId,
+        startedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+        callerName: hintedSite ? hintedSite.customerName : 'Twilio PSTN Caller',
+        siteId: hintedSite ? hintedSite.siteId : 'Pending',
+        language: hintedSite ? hintedSite.preferredLanguage.toUpperCase() : 'AUTO',
+        channel: 'twilio_pstn',
+        outcome: 'active',
+        durationSec: 0,
+        estimatedSavingsLabel: 'Active PSTN call',
+        summary: 'Active Twilio PSTN Media Stream call.',
+      };
+      if (effectiveCallSid && !sessionRecord.twilioCallSid) {
+        sessionRecord.twilioCallSid = effectiveCallSid;
       }
+      if (!existingSession) {
+        state.callSessions = [sessionRecord, ...state.callSessions];
+      }
+      broadcastState();
+
+      if (!process.env.GEMINI_API_KEY) {
+        finalizeCallSession('missing_api_key', 'Gemini Live API key is not configured.');
+        if (twilioWs.readyState === WebSocket.OPEN) {
+          twilioWs.close(1011, 'Voice AI unavailable');
+        }
+        return;
+      }
+
+      try {
+        const connectedSession = await liveAi.live.connect({
+          model: 'gemini-4-live',
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } } },
+            systemInstruction: buildSystemInstruction('auto', tenantId),
+            tools: [{ functionDeclarations: solarToolDeclarations }],
+          },
+          callbacks: {
+            onmessage: async (message: LiveServerMessage) => {
+              if (finalized) return;
+              const content = message.serverContent;
+              if (content?.interrupted && streamSid && twilioWs.readyState === WebSocket.OPEN) {
+                twilioWs.send(JSON.stringify({ event: 'clear', streamSid }));
+              }
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data && streamSid && twilioWs.readyState === WebSocket.OPEN) {
+                  const payload = geminiPcm24kToTwilioMulaw8kBase64(part.inlineData.data);
+                  twilioWs.send(JSON.stringify({ event: 'media', streamSid, media: { payload } }));
+                }
+              }
+              if (message.toolCall?.functionCalls?.length && sessionRecord) {
+                const functionResponses = [];
+                for (const call of message.toolCall.functionCalls) {
+                  const args = (call.args ?? {}) as Record<string, unknown>;
+                  const { result, log } = await executeSolarTool(
+                    call.name ?? 'unknown',
+                    args,
+                    'twilio_pstn',
+                    tenantId
+                  );
+                  if (call.name === 'lookup_site_telemetry' && (result as { found?: boolean }).found) {
+                    const foundSite = (result as { site: SolarSite }).site;
+                    sessionRecord.callerName = foundSite.customerName;
+                    sessionRecord.siteId = foundSite.siteId;
+                    sessionRecord.language = foundSite.preferredLanguage.toUpperCase();
+                  }
+                  if (call.name === 'schedule_technician_dispatch' && (result as { ok?: boolean }).ok) {
+                    hasDispatch = true;
+                    sessionRecord.outcome = 'dispatched';
+                    sessionRecord.summary = log.resultSummary;
+                  } else if (
+                    call.name === 'run_remote_inverter_command' &&
+                    (result as { ok?: boolean }).ok &&
+                    args.command !== 'read_dc_string_balance'
+                  ) {
+                    hasRemoteResolution = true;
+                    sessionRecord.outcome = 'resolved_remotely';
+                    sessionRecord.estimatedSavingsLabel = '$240 truck roll avoided';
+                    sessionRecord.summary = log.resultSummary;
+                  }
+                  functionResponses.push({ id: call.id, name: call.name, response: result });
+                }
+                geminiSession?.sendToolResponse({ functionResponses });
+              }
+            },
+            onerror: (err: unknown) => {
+              finalizeCallSession(
+                'gemini_error',
+                safeErrorMessage(err, 'Gemini Live bridge encountered an error.')
+              );
+              if (twilioWs.readyState === WebSocket.OPEN) {
+                twilioWs.close(1011, 'Voice AI error');
+              }
+            },
+            onclose: () => {
+              if (!finalized) {
+                finalizeCallSession('gemini_closed', 'Gemini Live stream closed unexpectedly.');
+                if (twilioWs.readyState === WebSocket.OPEN) {
+                  twilioWs.close(1011, 'Voice AI disconnected');
+                }
+              }
+            },
+          },
+        });
+
+        if (finalized || twilioWs.readyState !== WebSocket.OPEN) {
+          try {
+            connectedSession.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+
+        geminiSession = connectedSession;
+        phase = 'active';
+        const greetingPrompt = hintedSite
+          ? `A caller connected on the phone line for site ${hintedSite.siteId} (${hintedSite.customerName}). Greet them per policy and verify the site before troubleshooting.`
+          : 'A caller just connected on the phone line. Greet them per policy and ask for their name or site ID.';
+        geminiSession.sendRealtimeInput({ text: greetingPrompt });
+
+        while (bufferedMediaFrames.length > 0 && phase === 'active') {
+          const frame = bufferedMediaFrames.shift();
+          if (frame) {
+            const pcm16kBase64 = twilioMulaw8kToGeminiPcm16kBase64(frame);
+            geminiSession.sendRealtimeInput({
+              audio: { data: pcm16kBase64, mimeType: 'audio/pcm;rate=16000' },
+            });
+          }
+        }
+      } catch (err) {
+        finalizeCallSession(
+          'gemini_error',
+          safeErrorMessage(err, 'Failed to connect Twilio stream to Gemini Live.')
+        );
+        if (twilioWs.readyState === WebSocket.OPEN) {
+          twilioWs.close(1011, 'Voice AI connection failed');
+        }
+      }
+    };
+
+    twilioWs.on('message', (raw) => {
+      let msg: {
+        event?: string;
+        start?: {
+          streamSid?: string;
+          callSid?: string;
+          customParameters?: Record<string, string | undefined>;
+        };
+        media?: { payload?: string };
+      };
+      try {
+        msg = JSON.parse(raw.toString()) as typeof msg;
+      } catch {
+        return;
+      }
+
+      if (msg.event === 'connected') {
+        return;
+      }
+
+      if (msg.event === 'start') {
+        if (phase !== 'awaiting_start' || !msg.start) {
+          twilioWs.close(1008, 'Invalid start event state');
+          return;
+        }
+        const customParams = msg.start.customParameters ?? {};
+        const rawStreamToken = String(customParams.streamToken || '').trim();
+        const paramTenantId = String(customParams.tenantId || '').trim();
+        const paramSiteId = String(customParams.siteId || '').trim();
+        const startCallSid = String(msg.start.callSid || '').trim();
+        const startStreamSid = String(msg.start.streamSid || '').trim();
+
+        const candidateToken = verifyTwilioStreamToken(rawStreamToken, { consume: false });
+        if (!candidateToken) {
+          recordAuditEvent({
+            actorId: 'twilio',
+            actorEmail: 'twilio-media-stream',
+            actorRole: 'twilio',
+            tenantId: paramTenantId || 'EPC-ALL',
+            action: 'twilio_stream_auth_denied',
+            target: '/twilio/media-stream',
+            status: 'denied',
+            detail: 'Rejected start event: missing, invalid, expired, or replayed stream token.',
+          });
+          phase = 'closed';
+          clearTimeout(startTimeout);
+          twilioWs.close(1008, 'Unauthorized stream token');
+          return;
+        }
+
+        if (paramTenantId && candidateToken.tenantId !== paramTenantId) {
+          recordAuditEvent({
+            actorId: 'twilio',
+            actorEmail: 'twilio-media-stream',
+            actorRole: 'twilio',
+            tenantId: paramTenantId,
+            action: 'twilio_stream_tenant_mismatch',
+            target: candidateToken.streamId || '/twilio/media-stream',
+            status: 'denied',
+            detail: 'Rejected start event: tenantId parameter does not match signed stream token.',
+          });
+          phase = 'closed';
+          clearTimeout(startTimeout);
+          twilioWs.close(1008, 'Tenant mismatch');
+          return;
+        }
+
+        if (candidateToken.callSid && (!startCallSid || startCallSid !== candidateToken.callSid)) {
+          recordAuditEvent({
+            actorId: 'twilio',
+            actorEmail: 'twilio-media-stream',
+            actorRole: 'twilio',
+            tenantId: candidateToken.tenantId,
+            action: 'twilio_callsid_mismatch',
+            target: candidateToken.streamId || '/twilio/media-stream',
+            status: 'denied',
+            detail: !startCallSid
+              ? 'Rejected start event: missing CallSid for CallSid-bound stream token.'
+              : 'Rejected start event: CallSid does not match signed stream token.',
+          });
+          phase = 'closed';
+          clearTimeout(startTimeout);
+          twilioWs.close(1008, 'CallSid mismatch');
+          return;
+        }
+
+        if (!startStreamSid) {
+          phase = 'closed';
+          clearTimeout(startTimeout);
+          twilioWs.close(1008, 'Missing streamSid');
+          return;
+        }
+
+        consumeTwilioStreamJti(candidateToken.jti);
+        verifiedToken = candidateToken;
+        streamSid = startStreamSid;
+        clearTimeout(startTimeout);
+        void connectGeminiBridge(verifiedToken, startCallSid, paramSiteId);
+        return;
+      }
+
+      if (msg.event === 'media' && msg.media?.payload) {
+        if (phase === 'awaiting_start') {
+          return;
+        }
+        if (phase === 'connecting_ai') {
+          if (bufferedMediaFrames.length < TWILIO_MAX_BUFFERED_MEDIA_FRAMES) {
+            bufferedMediaFrames.push(msg.media.payload);
+          }
+          return;
+        }
+        if (phase === 'active' && geminiSession) {
+          const pcm16kBase64 = twilioMulaw8kToGeminiPcm16kBase64(msg.media.payload);
+          geminiSession.sendRealtimeInput({
+            audio: { data: pcm16kBase64, mimeType: 'audio/pcm;rate=16000' },
+          });
+        }
+        return;
+      }
+
+      if (msg.event === 'mark') {
+        return;
+      }
+
+      if (msg.event === 'stop') {
+        finalizeCallSession('twilio_stop');
+        if (twilioWs.readyState === WebSocket.OPEN) {
+          twilioWs.close(1000, 'Stream stopped');
+        }
+      }
+    });
+
+    twilioWs.on('error', () => {
+      finalizeCallSession('socket_error', 'Twilio Media Stream socket error.');
+    });
+
+    twilioWs.on('close', () => {
+      finalizeCallSession('socket_close');
     });
   });
 

@@ -106,10 +106,12 @@ describe('SolarFix Sprint 1 security & access control', () => {
       assert.equal(res.status, 401, `${method} ${route} should require authentication`);
     }
 
-    for (const wsPath of ['/ws/state', '/live', '/live-translate', '/twilio/media-stream']) {
+    for (const wsPath of ['/ws/state', '/live', '/live-translate']) {
       const result = await connectWsExpectStatus(`${WS_BASE}${wsPath}`);
       assert.equal(result.status, 401, `${wsPath} should reject unauthenticated upgrade`);
     }
+    const twilioWsRes = await connectWsExpectStatus(`${WS_BASE}/twilio/media-stream`);
+    assert.equal(twilioWsRes.status, 403, '/twilio/media-stream should reject unsigned upgrade');
   });
 
   it('claims one-time first-run admin setup and locks itself afterward', async () => {
@@ -324,7 +326,7 @@ describe('SolarFix Sprint 1 security & access control', () => {
     const unknownXml = await unknownDidRes.text();
     assert.ok(unknownXml.includes('<Hangup/>'));
 
-    // Known tenant DID receives signed one-time stream URL
+    // Known tenant DID receives clean <Stream url="..."> with nested <Parameter> elements
     const validParams = { To: '+14155550192', CallSid: 'CA_REPLAY_TEST' };
     const validSig = signTwilioWebhook(voiceUrl, validParams, TWILIO_TOKEN);
     const validRes = await fetch(voiceUrl, {
@@ -337,21 +339,55 @@ describe('SolarFix Sprint 1 security & access control', () => {
     });
     assert.equal(validRes.status, 200);
     const twiml = await validRes.text();
-    const match = /url="([^"]+)"/.exec(twiml);
-    assert.ok(match, 'TwiML must contain <Stream url="...">');
-    const streamUrl = match[1].replace(/&amp;/g, '&').replace(/^wss:/, 'ws:');
+    const urlMatch = /<Stream url="([^"]+)">/.exec(twiml);
+    assert.ok(urlMatch, 'TwiML must contain <Stream url="...">');
+    assert.ok(!urlMatch[1].includes('?'), 'Stream URL must not include custom query parameters');
+
+    const streamTokenMatch = /<Parameter name="streamToken" value="([^"]+)"/.exec(twiml);
+    const tenantMatch = /<Parameter name="tenantId" value="([^"]+)"/.exec(twiml);
+    assert.ok(streamTokenMatch && tenantMatch, 'TwiML must include streamToken and tenantId parameters');
+    const streamToken = streamTokenMatch[1];
+    const tenantId = tenantMatch[1];
+    const streamUrl = urlMatch[1];
+    const wsSig = signTwilioWebhook(streamUrl, {}, TWILIO_TOKEN);
+
+    const sendStartAndGetCloseCode = (customParameters: Record<string, string>, callSid: string) =>
+      new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(streamUrl, {
+          headers: { 'X-Twilio-Signature': wsSig },
+        });
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ event: 'connected' }));
+          ws.send(
+            JSON.stringify({
+              event: 'start',
+              start: { streamSid: 'MZ_SEC_TEST', callSid, customParameters },
+            })
+          );
+        });
+        ws.on('close', (code) => resolve(code));
+        ws.on('error', reject);
+      });
 
     // Tenant mismatch must be rejected without burning the legitimate token
-    const wrongTenantUrl = streamUrl.replace('tenantId=EPC-NA', 'tenantId=EPC-EU');
-    const wrongTenantStatus = await connectWsExpectStatus(wrongTenantUrl);
-    assert.equal(wrongTenantStatus.status, 401);
+    const mismatchCode = await sendStartAndGetCloseCode(
+      { tenantId: 'EPC-EU', streamToken },
+      'CA_REPLAY_TEST'
+    );
+    assert.equal(mismatchCode, 1008);
 
-    // Same token must still succeed once with the matching tenant
-    const firstConn = await connectWsExpectStatus(streamUrl);
-    assert.equal(firstConn.status, 101);
+    // Legitimate start succeeds auth (then closes 1011 because GEMINI_API_KEY is unset in test)
+    const firstCode = await sendStartAndGetCloseCode(
+      { tenantId, streamToken },
+      'CA_REPLAY_TEST'
+    );
+    assert.equal(firstCode, 1011);
 
-    // Replaying the same token must now be rejected with 401
-    const replayConn = await connectWsExpectStatus(streamUrl);
-    assert.equal(replayConn.status, 401, 'Replayed Twilio stream token must be rejected');
+    // Replaying the same token must now be rejected with 1008
+    const replayCode = await sendStartAndGetCloseCode(
+      { tenantId, streamToken },
+      'CA_REPLAY_TEST'
+    );
+    assert.equal(replayCode, 1008, 'Replayed Twilio stream token must be rejected');
   });
 });
