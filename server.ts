@@ -832,14 +832,24 @@ const solarToolDeclarations: FunctionDeclaration[] = [
   },
 ];
 
-function executeSolarTool(
+const ALLOWED_REMOTE_COMMANDS = new Set([
+  'read_dc_string_balance',
+  'soft_reboot',
+  'clear_latching_fault',
+]);
+
+async function executeSolarTool(
   name: string,
   args: Record<string, unknown>,
-  channel: DispatchTicket['channel'] = 'gemini_live_web'
-): { result: Record<string, unknown>; log: ToolExecutionLog } {
+  channel: DispatchTicket['channel'] = 'gemini_live_web',
+  callerTenantId = 'EPC-ALL'
+): Promise<{ result: Record<string, unknown>; log: ToolExecutionLog }> {
   const startedAt = Date.now();
   let result: Record<string, unknown> = { ok: false, error: 'Unknown tool' };
   let resultSummary = '';
+
+  const isSiteAccessible = (site: SolarSite): boolean =>
+    !callerTenantId || callerTenantId === 'EPC-ALL' || site.tenantId === callerTenantId;
 
   const findSite = (q: string): SolarSite | undefined => {
     const norm = q.trim().toLowerCase();
@@ -847,9 +857,10 @@ function executeSolarTool(
     const digits = norm.replace(/\D/g, '');
     return state.sites.find(
       (s) =>
-        s.siteId.toLowerCase() === norm ||
-        s.customerName.toLowerCase().includes(norm) ||
-        (digits.length >= 4 && s.phone.replace(/\D/g, '').includes(digits))
+        isSiteAccessible(s) &&
+        (s.siteId.toLowerCase() === norm ||
+          s.customerName.toLowerCase().includes(norm) ||
+          (digits.length >= 4 && s.phone.replace(/\D/g, '').includes(digits)))
     );
   };
 
@@ -872,11 +883,14 @@ function executeSolarTool(
     } else {
       result = {
         found: false,
-        availableSampleSites: state.sites.map((s) => ({
-          siteId: s.siteId,
-          customerName: s.customerName,
-          region: s.region,
-        })),
+        availableSampleSites: state.sites
+          .filter(isSiteAccessible)
+          .slice(0, 6)
+          .map((s) => ({
+            siteId: s.siteId,
+            customerName: s.customerName,
+            region: s.region,
+          })),
       };
       resultSummary = `No exact match for "${query}"`;
     }
@@ -897,12 +911,21 @@ function executeSolarTool(
     }
   } else if (name === 'run_remote_inverter_command') {
     const siteId = String(args.siteId ?? '').trim().toUpperCase();
-    const command = String(args.command ?? 'soft_reboot');
+    const command = String(args.command ?? '').trim();
     const site = state.sites.find((s) => s.siteId.toUpperCase() === siteId);
 
-    if (!site) {
+    if (!ALLOWED_REMOTE_COMMANDS.has(command)) {
+      result = {
+        ok: false,
+        error: `Unsupported command "${command}". Allowed: ${Array.from(ALLOWED_REMOTE_COMMANDS).join(', ')}.`,
+      };
+      resultSummary = `Rejected disallowed remote command "${command}" on ${siteId || 'unknown'}`;
+    } else if (!site) {
       result = { ok: false, error: `Site ${siteId} not found.` };
       resultSummary = `Failed: site ${siteId} not found`;
+    } else if (!isSiteAccessible(site)) {
+      result = { ok: false, error: `Cross-tenant access denied for site ${siteId}.` };
+      resultSummary = `Blocked cross-tenant remote command on ${site.siteId}`;
     } else if (command === 'read_dc_string_balance') {
       result = {
         ok: true,
@@ -956,56 +979,91 @@ function executeSolarTool(
         newStatus: 'online',
         gridVoltageV: site.gridVoltageV,
         ticketId: resolvedTicket.id,
+        oemControlMode: 'simulated_demo',
+        disclaimer:
+          'Telemetry updated in local operational state; connect a live OEM inverter adapter for physical hardware actuation.',
       };
-      resultSummary = `Executed ${command} on ${site.siteId} · Online (${site.gridVoltageV}V) · ${resolvedTicket.id}`;
+      resultSummary = `Executed ${command} on ${site.siteId} (demo telemetry) · Online (${site.gridVoltageV}V) · ${resolvedTicket.id}`;
     }
   } else if (name === 'schedule_technician_dispatch') {
     const siteId = String(args.siteId ?? '').trim().toUpperCase();
     const site = state.sites.find((s) => s.siteId.toUpperCase() === siteId);
-    const priority = args.priority === 'urgent' ? 'urgent' : 'standard';
-    const windowStr = String(
-      args.preferredWindow ||
-        (priority === 'urgent' ? 'Today 2:00 PM - 4:00 PM' : 'Tomorrow 9:00 AM - 11:00 AM')
-    );
-    const techByRegion: Record<string, string> = {
-      NA: 'Maya Lin (Master Solar Tech)',
-      EU: 'Stefan Bauer (VDE Zertifiziert)',
-      LATAM: 'Lucía Navarro (Técnica BT/AT)',
-      APAC: 'Vikram Rao (HV Solar Lead)',
-    };
-    const assigned = techByRegion[site?.region ?? 'NA'] ?? 'Maya Lin (Master Solar Tech)';
+    if (site && !isSiteAccessible(site)) {
+      result = { ok: false, error: `Cross-tenant dispatch denied for site ${siteId}.` };
+      resultSummary = `Blocked cross-tenant dispatch on ${site.siteId}`;
+    } else if (!site && callerTenantId && callerTenantId !== 'EPC-ALL') {
+      result = { ok: false, error: `Site ${siteId} not found in tenant ${callerTenantId}.` };
+      resultSummary = `Rejected unknown site dispatch ${siteId} for ${callerTenantId}`;
+    } else {
+      const priority = args.priority === 'urgent' ? 'urgent' : 'standard';
+      const windowStr = String(
+        args.preferredWindow ||
+          (priority === 'urgent' ? 'Today 2:00 PM - 4:00 PM' : 'Tomorrow 9:00 AM - 11:00 AM')
+      );
+      const techByRegion: Record<string, string> = {
+        NA: 'Maya Lin (Master Solar Tech)',
+        EU: 'Stefan Bauer (VDE Zertifiziert)',
+        LATAM: 'Lucía Navarro (Técnica BT/AT)',
+        MENA: 'Tariq Al-Mansoor (DEWA HV Tech)',
+        APAC: 'Vikram Rao (HV Solar Lead)',
+      };
+      const assigned = techByRegion[site?.region ?? 'NA'] ?? 'Maya Lin (Master Solar Tech)';
 
-    const newTicket: DispatchTicket = {
-      id: `TKT-${Math.floor(9100 + Math.random() * 899)}`,
-      tenantId: site?.tenantId ?? 'EPC-NA',
-      siteId: site ? site.siteId : siteId || 'UNKNOWN',
-      customerName: site ? site.customerName : 'Caller',
-      phone: site ? site.phone : 'On file',
-      faultCode: site?.activeFaultCode || 'FIELD',
-      issueSummary: String(args.issueSummary || 'On-site solar diagnostic required.'),
-      priority,
-      status: 'scheduled',
-      assignedTechnician: assigned,
-      scheduledWindow: windowStr,
-      warrantyCovered: true,
-      createdAt: 'Just now',
-      channel,
-    };
-    state.tickets = [newTicket, ...state.tickets];
+      const newTicket: DispatchTicket = {
+        id: `TKT-${Math.floor(9100 + Math.random() * 899)}`,
+        tenantId: site?.tenantId ?? (callerTenantId !== 'EPC-ALL' ? callerTenantId : 'EPC-NA'),
+        siteId: site ? site.siteId : siteId || 'UNKNOWN',
+        customerName: site ? site.customerName : 'Caller',
+        phone: site ? site.phone : 'On file',
+        faultCode: site?.activeFaultCode || 'FIELD',
+        issueSummary: String(args.issueSummary || 'On-site solar diagnostic required.'),
+        priority,
+        status: 'scheduled',
+        assignedTechnician: assigned,
+        scheduledWindow: windowStr,
+        warrantyCovered: true,
+        createdAt: 'Just now',
+        channel,
+      };
+      state.tickets = [newTicket, ...state.tickets];
 
-    result = { ok: true, ticket: newTicket };
-    resultSummary = `Dispatched ${assigned} for ${newTicket.siteId} (${windowStr}) · ${newTicket.id}`;
+      result = { ok: true, ticket: newTicket };
+      resultSummary = `Dispatched ${assigned} for ${newTicket.siteId} (${windowStr}) · ${newTicket.id}`;
+    }
   } else if (name === 'send_caller_sms_summary') {
     const siteId = String(args.siteId ?? '').trim().toUpperCase();
     const site = state.sites.find((s) => s.siteId.toUpperCase() === siteId);
-    const message = String(args.message ?? '');
-    result = {
-      ok: true,
-      deliveredTo: site?.phone ?? 'Caller phone',
-      message,
-      provider: 'Twilio Programmable Messaging',
-    };
-    resultSummary = `Sent recap to ${site?.phone ?? siteId}: "${message.slice(0, 64)}${message.length > 64 ? '…' : ''}"`;
+    const message = String(args.message ?? '').trim().slice(0, 320);
+    if (site && !isSiteAccessible(site)) {
+      result = { ok: false, error: `Cross-tenant SMS denied for site ${siteId}.` };
+      resultSummary = `Blocked cross-tenant SMS for ${site.siteId}`;
+    } else if (!message) {
+      result = { ok: false, error: 'SMS message body is required.' };
+      resultSummary = `Skipped empty SMS recap for ${siteId || 'unknown'}`;
+    } else if (site?.phone && isTwilioRestConfigured()) {
+      const delivery = await sendTwilioSms(site.phone, message);
+      result = {
+        ok: delivery.ok,
+        deliveredTo: site.phone,
+        message,
+        deliveryStatus: delivery.status,
+        provider: 'Twilio Programmable Messaging',
+        providerSid: delivery.sid ?? null,
+        error: delivery.error ?? null,
+      };
+      resultSummary = delivery.ok
+        ? `Twilio SMS (${delivery.status}, SID ${delivery.sid}) to ${site.phone}`
+        : `Twilio SMS failed to ${site.phone}: ${delivery.error}`;
+    } else {
+      result = {
+        ok: true,
+        deliveredTo: site?.phone ?? 'Caller phone',
+        message,
+        deliveryStatus: 'simulated',
+        provider: 'SolarFix Demo Simulator (set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER for live SMS)',
+      };
+      resultSummary = `Simulated SMS recap for ${site?.phone ?? siteId}: "${message.slice(0, 64)}${message.length > 64 ? '…' : ''}"`;
+    }
   }
 
   const log: ToolExecutionLog = {
@@ -1093,14 +1151,18 @@ async function runToolGroundedTurn(
   let reply = '';
 
   for (let step = 0; step < 5; step++) {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents,
-      config: {
-        systemInstruction: buildSystemInstruction(language, tenantId),
-        tools: [{ functionDeclarations: solarToolDeclarations }],
-      },
-    });
+    const response = await withTimeout(
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents,
+        config: {
+          systemInstruction: buildSystemInstruction(language, tenantId),
+          tools: [{ functionDeclarations: solarToolDeclarations }],
+        },
+      }),
+      20_000,
+      'Gemini tool turn'
+    );
 
     const modelContent = response.candidates?.[0]?.content;
     const calls = response.functionCalls;
@@ -1112,10 +1174,11 @@ async function runToolGroundedTurn(
       });
       const responseParts: Array<Record<string, unknown>> = [];
       for (const call of calls) {
-        const { result, log } = executeSolarTool(
+        const { result, log } = await executeSolarTool(
           call.name ?? 'unknown',
           (call.args ?? {}) as Record<string, unknown>,
-          channel
+          channel,
+          tenantId
         );
         executedTools.push(log);
         responseParts.push({
@@ -1445,6 +1508,186 @@ function verifyTwilioRequestSignature(req: express.Request): boolean {
   const expBuf = Buffer.from(expected, 'utf8');
   if (sigBuf.length !== expBuf.length) return false;
   return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+const VALID_TENANT_IDS = new Set(EPC_TENANTS.map((t) => t.tenantId));
+const EPHEMERAL_STREAM_SECRET = crypto.randomBytes(32).toString('hex');
+const MAX_CONCURRENT_TWILIO_STREAMS = 12;
+
+function getStreamTokenSecret(): string {
+  return (process.env.TWILIO_AUTH_TOKEN || '').trim() || EPHEMERAL_STREAM_SECRET;
+}
+
+function createTwilioStreamToken(tenantId: string, callSid = ''): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      tenantId,
+      callSid: callSid.slice(0, 64),
+      exp: Date.now() + 10 * 60 * 1000,
+    }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getStreamTokenSecret())
+    .update(payload, 'utf8')
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyTwilioStreamToken(
+  token: string | null
+): { tenantId: string; callSid: string } | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getStreamTokenSecret())
+    .update(payloadB64, 'utf8')
+    .digest('base64url');
+  const sigBuf = Buffer.from(sigB64, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      tenantId?: string;
+      callSid?: string;
+      exp?: number;
+    };
+    if (!parsed.exp || parsed.exp <= Date.now()) return null;
+    if (!parsed.tenantId || !VALID_TENANT_IDS.has(parsed.tenantId)) return null;
+    return { tenantId: parsed.tenantId, callSid: String(parsed.callSid || '') };
+  } catch {
+    return null;
+  }
+}
+
+function normalizePhoneDigits(raw: string | undefined): string {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+function toE164Phone(raw: string | undefined): string | null {
+  const trimmed = String(raw || '').trim();
+  const digits = normalizePhoneDigits(trimmed);
+  if (digits.length < 7 || digits.length > 15) return null;
+  return trimmed.startsWith('+') ? `+${digits}` : `+${digits}`;
+}
+
+function isTwilioRestConfigured(): boolean {
+  return Boolean(
+    (process.env.TWILIO_ACCOUNT_SID || '').trim() &&
+      (process.env.TWILIO_AUTH_TOKEN || '').trim() &&
+      (process.env.TWILIO_PHONE_NUMBER || '').trim()
+  );
+}
+
+function getTwilioBasicAuthHeader(): string {
+  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  return `Basic ${Buffer.from(`${sid}:${token}`, 'utf8').toString('base64')}`;
+}
+
+async function sendTwilioSms(
+  toRaw: string,
+  bodyText: string
+): Promise<{
+  configured: boolean;
+  ok: boolean;
+  status: 'queued' | 'sent' | 'failed' | 'simulated';
+  sid?: string;
+  error?: string;
+}> {
+  if (!isTwilioRestConfigured()) {
+    return { configured: false, ok: true, status: 'simulated' };
+  }
+  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const fromE164 = toE164Phone(process.env.TWILIO_PHONE_NUMBER);
+  const toE164 = toE164Phone(toRaw);
+  if (!fromE164 || !toE164) {
+    return {
+      configured: true,
+      ok: false,
+      status: 'failed',
+      error: 'Invalid E.164 recipient or TWILIO_PHONE_NUMBER.',
+    };
+  }
+  const params = new URLSearchParams({
+    To: toE164,
+    From: fromE164,
+    Body: bodyText.slice(0, 1600),
+  });
+  const res = await withTimeout(
+    fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
+      method: 'POST',
+      headers: {
+        Authorization: getTwilioBasicAuthHeader(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    }),
+    10_000,
+    'Twilio Messages API'
+  );
+  const data = (await res.json()) as { sid?: string; status?: string; message?: string };
+  if (!res.ok || !data.sid) {
+    return {
+      configured: true,
+      ok: false,
+      status: 'failed',
+      error: data.message || `Twilio returned HTTP ${res.status}`,
+    };
+  }
+  return {
+    configured: true,
+    ok: true,
+    status: data.status === 'sent' ? 'sent' : 'queued',
+    sid: data.sid,
+  };
+}
+
+async function createTwilioOutboundCall(options: {
+  toRaw: string;
+  twimlUrl: string;
+  statusCallbackUrl?: string;
+}): Promise<{ ok: boolean; sid?: string; status?: string; error?: string }> {
+  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const fromE164 = toE164Phone(process.env.TWILIO_PHONE_NUMBER);
+  const toE164 = toE164Phone(options.toRaw);
+  if (!sid || !fromE164 || !toE164) {
+    return { ok: false, error: 'Missing valid TWILIO_ACCOUNT_SID, TWILIO_PHONE_NUMBER, or target phone.' };
+  }
+  const params = new URLSearchParams({
+    To: toE164,
+    From: fromE164,
+    Url: options.twimlUrl,
+    Method: 'POST',
+  });
+  if (options.statusCallbackUrl) {
+    params.set('StatusCallback', options.statusCallbackUrl);
+    params.set('StatusCallbackMethod', 'POST');
+  }
+  const res = await withTimeout(
+    fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`, {
+      method: 'POST',
+      headers: {
+        Authorization: getTwilioBasicAuthHeader(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    }),
+    10_000,
+    'Twilio Calls API'
+  );
+  const data = (await res.json()) as { sid?: string; status?: string; message?: string };
+  if (!res.ok || !data.sid) {
+    return {
+      ok: false,
+      error: data.message || `Twilio Calls API returned HTTP ${res.status}`,
+    };
+  }
+  return { ok: true, sid: data.sid, status: data.status || 'queued' };
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -2187,17 +2430,42 @@ Provide:
         englishSummary?: string;
       };
 
+      const smsBody = String(
+        parsed.message ||
+          `SolarFix Voice recap for ${session.siteId}: ${session.summary} Keep inverter covers closed.`
+      ).slice(0, 320);
+      const recipientPhone = site?.phone ?? 'On file';
+      const delivery =
+        site?.phone && isTwilioRestConfigured()
+          ? await sendTwilioSms(site.phone, smsBody)
+          : { configured: false, ok: true, status: 'simulated' as const };
+
+      if (delivery.configured && !delivery.ok) {
+        const failedRecap: HomeownerSmsRecap = {
+          id: `SMS-${Math.floor(4000 + Math.random() * 5999)}`,
+          sentAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+          recipientPhone,
+          language: session.language,
+          message: smsBody,
+          englishSummary: String(parsed.englishSummary || session.summary),
+          deliveryStatus: 'failed',
+          providerError: delivery.error,
+        };
+        session.smsRecap = failedRecap;
+        broadcastState();
+        res.status(502).json({ error: delivery.error || 'Twilio SMS delivery failed.', smsRecap: failedRecap });
+        return;
+      }
+
       const smsRecap: HomeownerSmsRecap = {
-        id: `SMS-${Math.floor(4000 + Math.random() * 5999)}`,
+        id: delivery.sid || `SMS-${Math.floor(4000 + Math.random() * 5999)}`,
         sentAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-        recipientPhone: site?.phone ?? 'On file',
+        recipientPhone,
         language: session.language,
-        message: String(
-          parsed.message ||
-            `SolarFix Voice recap for ${session.siteId}: ${session.summary} Keep inverter covers closed.`
-        ),
+        message: smsBody,
         englishSummary: String(parsed.englishSummary || session.summary),
-        deliveryStatus: 'sent',
+        deliveryStatus: delivery.status,
+        providerSid: delivery.sid,
       };
 
       session.smsRecap = smsRecap;
@@ -2211,7 +2479,10 @@ Provide:
           }),
           toolName: 'send_caller_sms_summary',
           args: { callId: session.id, siteId: session.siteId, phone: smsRecap.recipientPhone },
-          resultSummary: `Post-call SMS ${smsRecap.id} delivered (${smsRecap.language}) to ${smsRecap.recipientPhone}`,
+          resultSummary:
+            delivery.status === 'simulated'
+              ? `Simulated post-call SMS ${smsRecap.id} (${smsRecap.language}) for ${smsRecap.recipientPhone}`
+              : `Twilio SMS ${smsRecap.id} (${delivery.status}, ${smsRecap.language}) to ${smsRecap.recipientPhone}`,
           latencyMs: 36,
         },
         ...state.toolLogs,
@@ -2967,7 +3238,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     });
   });
 
-  // Real Twilio Voice Webhook -> Multi-tenant DID lookup & TwiML Stream
+  // Real Twilio Voice Webhook -> Strict DID lookup, signed stream token & TwiML Stream
   app.post('/api/twilio/voice', (req, res) => {
     if (!verifyTwilioRequestSignature(req)) {
       res.status(403).type('text/plain').send('Invalid Twilio webhook signature.');
@@ -2978,11 +3249,43 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       req.headers['x-forwarded-proto'] === 'http' && !host.includes('run.app')
         ? 'ws'
         : 'wss';
-    const calledDid = String(req.body?.To || '');
-    const matchedTenant =
-      EPC_TENANTS.find((t) => t.twilioDidNumber === calledDid) ?? EPC_TENANTS[0];
+    const calledDid = String(req.body?.To || '').trim();
+    const calledDigits = normalizePhoneDigits(calledDid);
+    const configuredFromDigits = normalizePhoneDigits(process.env.TWILIO_PHONE_NUMBER);
+    const queryTenantId =
+      typeof req.query.tenantId === 'string' && VALID_TENANT_IDS.has(req.query.tenantId)
+        ? req.query.tenantId
+        : undefined;
+
+    let matchedTenant = calledDigits
+      ? EPC_TENANTS.find(
+          (t) => t.tenantId !== 'EPC-ALL' && normalizePhoneDigits(t.twilioDidNumber) === calledDigits
+        )
+      : undefined;
+
+    if (!matchedTenant && calledDigits && configuredFromDigits && calledDigits === configuredFromDigits) {
+      matchedTenant = EPC_TENANTS.find((t) => t.tenantId === (queryTenantId || 'EPC-NA'));
+    }
+
+    if (!matchedTenant && !calledDigits && queryTenantId) {
+      matchedTenant = EPC_TENANTS.find((t) => t.tenantId === queryTenantId);
+    }
+
+    if (!matchedTenant && !calledDigits && !isTwilioVerificationEnforced()) {
+      matchedTenant = EPC_TENANTS.find((t) => t.tenantId === 'EPC-NA');
+    }
+
+    if (!matchedTenant) {
+      res.type('text/xml').send(
+        `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Say>This SolarFix service number is not assigned to an active tenant.</Say>\n  <Hangup/>\n</Response>`
+      );
+      return;
+    }
+
+    const callSid = String(req.body?.CallSid || '').slice(0, 64);
+    const streamToken = createTwilioStreamToken(matchedTenant.tenantId, callSid);
     const streamUrl = escapeXml(
-      `${proto}://${host}/twilio/media-stream?tenantId=${encodeURIComponent(matchedTenant.tenantId)}`
+      `${proto}://${host}/twilio/media-stream?tenantId=${encodeURIComponent(matchedTenant.tenantId)}&token=${encodeURIComponent(streamToken)}`
     );
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -2991,6 +3294,33 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   </Connect>
 </Response>`;
     res.type('text/xml').send(twiml);
+  });
+
+  // Real Twilio Call Status Callback -> reconcile CallSid, actual duration, and outcome
+  app.post('/api/twilio/status', (req, res) => {
+    if (!verifyTwilioRequestSignature(req)) {
+      res.status(403).type('text/plain').send('Invalid Twilio webhook signature.');
+      return;
+    }
+    const callSid = String(req.body?.CallSid || '').trim();
+    const callStatus = String(req.body?.CallStatus || '').trim().toLowerCase();
+    const callDuration = Math.max(0, Number(req.body?.CallDuration || 0) || 0);
+    if (callSid) {
+      const session = state.callSessions.find(
+        (c) => c.id === callSid || c.twilioCallSid === callSid
+      );
+      if (session) {
+        if (callDuration > 0) session.durationSec = callDuration;
+        if (['busy', 'no-answer', 'failed', 'canceled'].includes(callStatus)) {
+          session.outcome = 'unresolved';
+          session.summary = `Twilio call ${callStatus}.`;
+        } else if (callStatus === 'completed' && session.outcome === 'active') {
+          session.outcome = 'caller_disconnected';
+        }
+        broadcastState();
+      }
+    }
+    res.status(204).send();
   });
 
   // Real Twilio WhatsApp Business Webhook
@@ -3668,12 +3998,8 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     });
   });
 
-  // Proactive Outbound Fault Calling Engine
+  // Proactive Outbound Fault Calling Engine (Real Twilio Calls API when configured + public APP_URL; labeled demo fallback otherwise)
   app.post('/api/outbound/trigger', async (req, res) => {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(500).json({ error: 'GEMINI_API_KEY is not configured.' });
-      return;
-    }
     try {
       const { siteId } = req.body as { siteId?: string };
       const site = siteId
@@ -3692,10 +4018,68 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         tenant.tariffPerKwh
       ).toFixed(2);
 
+      const publicAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      const canPlaceRealCall =
+        isTwilioRestConfigured() &&
+        publicAppUrl.startsWith('https://') &&
+        !publicAppUrl.includes('localhost');
+
+      if (canPlaceRealCall) {
+        const twimlUrl = `${publicAppUrl}/api/twilio/voice?tenantId=${encodeURIComponent(site.tenantId)}&outboundSiteId=${encodeURIComponent(site.siteId)}`;
+        const statusCallbackUrl = `${publicAppUrl}/api/twilio/status`;
+        const callRes = await createTwilioOutboundCall({
+          toRaw: site.phone,
+          twimlUrl,
+          statusCallbackUrl,
+        });
+        if (!callRes.ok || !callRes.sid) {
+          res.status(502).json({
+            error: callRes.error || 'Failed to initiate Twilio outbound call.',
+            providerMode: 'twilio_live',
+          });
+          return;
+        }
+        const liveSession: CallSessionRecord = {
+          id: callRes.sid,
+          twilioCallSid: callRes.sid,
+          providerMode: 'twilio_live',
+          tenantId: site.tenantId,
+          startedAt: new Date().toLocaleTimeString('en-US', {
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+          callerName: site.customerName,
+          siteId: site.siteId,
+          language: site.preferredLanguage.toUpperCase(),
+          channel: 'proactive_outbound',
+          outcome: 'active',
+          durationSec: 0,
+          estimatedSavingsLabel: `Twilio Call ${callRes.status || 'queued'}`,
+          summary: `Live Twilio outbound call initiated (${callRes.sid}) to ${site.phone} for ${site.activeFaultCode ?? 'telemetry alert'}.`,
+        };
+        state.callSessions = [liveSession, ...state.callSessions];
+        broadcastState();
+        res.json({
+          ok: true,
+          providerMode: 'twilio_live',
+          twilioCallSid: callRes.sid,
+          session: liveSession,
+          reply: liveSession.summary,
+          executedTools: [],
+          state: getOperationalState(),
+        });
+        return;
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({ error: 'GEMINI_API_KEY is not configured.' });
+        return;
+      }
+
       const { reply, executedTools } = await runToolGroundedTurn(
         [
           {
-            text: `Initiate a PROACTIVE OUTBOUND VOICE CALL to ${site.customerName} (Site ${site.siteId}, ${site.address}) in ${site.preferredLanguage.toUpperCase()}. Telemetry detected ${offlineHrs} hours of lost solar production (~${tenant.currencySymbol}${estimatedLoss} revenue loss) with active fault ${site.activeFaultCode ?? 'unknown'}. Look up telemetry, verify fault safety, execute safe remote recovery if allowed by NEC/IEC gate or schedule certified dispatch, and send an SMS recap.`,
+            text: `Initiate a SIMULATED PROACTIVE OUTBOUND VOICE CALL demo to ${site.customerName} (Site ${site.siteId}, ${site.address}) in ${site.preferredLanguage.toUpperCase()}. Telemetry detected ${offlineHrs} hours of lost solar production (~${tenant.currencySymbol}${estimatedLoss} revenue loss) with active fault ${site.activeFaultCode ?? 'unknown'}. Look up telemetry, verify fault safety, execute safe remote recovery if allowed by NEC/IEC gate or schedule certified dispatch, and compose a recap via send_caller_sms_summary.`,
           },
         ],
         site.preferredLanguage,
@@ -3703,8 +4087,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         'proactive_outbound'
       );
 
+      const hasDispatch = executedTools.some((t) => t.toolName === 'schedule_technician_dispatch');
+      const hasRecovery = executedTools.some(
+        (t) => t.toolName === 'run_remote_inverter_command' && !t.resultSummary.startsWith('Blocked') && !t.resultSummary.startsWith('Rejected')
+      );
+
       const session: CallSessionRecord = {
-        id: `OUT-${Math.floor(500 + Math.random() * 499)}`,
+        id: `OUT-SIM-${Math.floor(500 + Math.random() * 499)}`,
+        providerMode: 'simulated_demo',
         tenantId: site.tenantId,
         startedAt: new Date().toLocaleTimeString('en-US', {
           hour: '2-digit',
@@ -3714,15 +4104,22 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         siteId: site.siteId,
         language: site.preferredLanguage.toUpperCase(),
         channel: 'proactive_outbound',
-        outcome: site.activeFaultCode === null ? 'resolved_remotely' : 'dispatched',
-        durationSec: 68,
-        estimatedSavingsLabel: `${tenant.currencySymbol}${estimatedLoss} loss halted`,
-        summary: reply.slice(0, 160),
+        outcome: hasDispatch ? 'dispatched' : hasRecovery ? 'resolved_remotely' : 'unresolved',
+        durationSec: 0,
+        estimatedSavingsLabel: `Simulated demo (~${tenant.currencySymbol}${estimatedLoss} est.)`,
+        summary: `[Simulated Demo — Twilio PSTN not dialed] ${reply.slice(0, 140)}`,
       };
       state.callSessions = [session, ...state.callSessions];
       broadcastState();
 
-      res.json({ ok: true, session, reply, executedTools, state: getOperationalState() });
+      res.json({
+        ok: true,
+        providerMode: 'simulated_demo',
+        session,
+        reply,
+        executedTools,
+        state: getOperationalState(),
+      });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Outbound trigger failed.') });
     }
@@ -3756,14 +4153,18 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       let finalReply = '';
 
       for (let step = 0; step < 4; step++) {
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents,
-          config: {
-            systemInstruction: buildSystemInstruction(language, tenantId),
-            tools: [{ functionDeclarations: solarToolDeclarations }],
-          },
-        });
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents,
+            config: {
+              systemInstruction: buildSystemInstruction(language, tenantId),
+              tools: [{ functionDeclarations: solarToolDeclarations }],
+            },
+          }),
+          20_000,
+          'Gemini triage turn'
+        );
 
         const modelContent = response.candidates?.[0]?.content;
         const calls = response.functionCalls;
@@ -3776,10 +4177,11 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
 
           const responseParts: Array<Record<string, unknown>> = [];
           for (const call of calls) {
-            const { result, log } = executeSolarTool(
+            const { result, log } = await executeSolarTool(
               call.name ?? 'unknown',
               (call.args ?? {}) as Record<string, unknown>,
-              'operator'
+              'operator',
+              tenantId
             );
             executedTools.push(log);
             responseParts.push({
@@ -3866,6 +4268,19 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         translateWss.emit('connection', ws, request)
       );
     } else if (urlPath === '/twilio/media-stream') {
+      if (twilioWss.clients.size >= MAX_CONCURRENT_TWILIO_STREAMS) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const reqUrl = new URL(request.url || '/twilio/media-stream', 'http://localhost');
+      const verifiedToken = verifyTwilioStreamToken(reqUrl.searchParams.get('token'));
+      const queryTenant = reqUrl.searchParams.get('tenantId') || '';
+      if (!verifiedToken || (queryTenant && verifiedToken.tenantId !== queryTenant)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       twilioWss.handleUpgrade(request, socket, head, (ws) =>
         twilioWss.emit('connection', ws, request)
       );
@@ -4034,6 +4449,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
 
     let geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let isClosed = false;
+    let hasRemoteResolution = false;
 
     try {
       geminiSession = await liveAi.live.connect({
@@ -4052,7 +4468,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
               clientWs.send(JSON.stringify({ ready: true, callId, voiceName, language, tenantId }));
             }
           },
-          onmessage: (message: LiveServerMessage) => {
+          onmessage: async (message: LiveServerMessage) => {
             if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
             const content = message.serverContent;
 
@@ -4078,10 +4494,11 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
               const functionResponses = [];
               for (const call of message.toolCall.functionCalls) {
                 const args = (call.args ?? {}) as Record<string, unknown>;
-                const { result, log } = executeSolarTool(
+                const { result, log } = await executeSolarTool(
                   call.name ?? 'unknown',
                   args,
-                  'gemini_live_web'
+                  'gemini_live_web',
+                  tenantId
                 );
 
                 if (call.name === 'lookup_site_telemetry' && (result as { found?: boolean }).found) {
@@ -4091,13 +4508,15 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
                   sessionRecord.tenantId = foundSite.tenantId;
                   sessionRecord.language = foundSite.preferredLanguage.toUpperCase();
                 }
-                if (call.name === 'schedule_technician_dispatch') {
+                if (call.name === 'schedule_technician_dispatch' && (result as { ok?: boolean }).ok) {
                   sessionRecord.outcome = 'dispatched';
                   sessionRecord.summary = log.resultSummary;
                 } else if (
                   call.name === 'run_remote_inverter_command' &&
-                  (result as { ok?: boolean }).ok
+                  (result as { ok?: boolean }).ok &&
+                  args.command !== 'read_dc_string_balance'
                 ) {
+                  hasRemoteResolution = true;
                   sessionRecord.outcome = 'resolved_remotely';
                   sessionRecord.estimatedSavingsLabel = '$240 truck roll avoided';
                   sessionRecord.summary = log.resultSummary;
@@ -4168,7 +4587,10 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         sessionRecord.durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
       }
       if (sessionRecord.outcome === 'active') {
-        sessionRecord.outcome = 'resolved_remotely';
+        sessionRecord.outcome = hasRemoteResolution ? 'resolved_remotely' : 'caller_disconnected';
+        if (!hasRemoteResolution) {
+          sessionRecord.estimatedSavingsLabel = 'Session ended before resolution';
+        }
       }
       broadcastState();
       try {
@@ -4189,12 +4611,25 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     }
 
     const url = new URL(request.url || '/twilio/media-stream', 'http://localhost');
-    const tenantId = url.searchParams.get('tenantId') || 'EPC-ALL';
+    const verifiedToken = verifyTwilioStreamToken(url.searchParams.get('token'));
+    if (!verifiedToken) {
+      twilioWs.close(1008, 'Unauthorized stream token');
+      return;
+    }
+    const tenantId = verifiedToken.tenantId;
     let streamSid = '';
-    const callId = `PSTN-${Math.floor(100 + Math.random() * 899)}`;
+    const callId = verifiedToken.callSid || `PSTN-${Math.floor(100 + Math.random() * 899)}`;
     const startedMs = Date.now();
-    const sessionRecord: CallSessionRecord = {
+    let hasRemoteResolution = false;
+    const existingSession = verifiedToken.callSid
+      ? state.callSessions.find(
+          (c) => c.id === verifiedToken.callSid || c.twilioCallSid === verifiedToken.callSid
+        )
+      : undefined;
+    const sessionRecord: CallSessionRecord = existingSession ?? {
       id: callId,
+      twilioCallSid: verifiedToken.callSid || undefined,
+      providerMode: 'twilio_live',
       tenantId,
       startedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
       callerName: 'Twilio PSTN Caller',
@@ -4206,7 +4641,9 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       estimatedSavingsLabel: 'Active PSTN call',
       summary: 'Active Twilio PSTN Media Stream call.',
     };
-    state.callSessions = [sessionRecord, ...state.callSessions];
+    if (!existingSession) {
+      state.callSessions = [sessionRecord, ...state.callSessions];
+    }
     broadcastState();
 
     let geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
@@ -4220,7 +4657,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
           tools: [{ functionDeclarations: solarToolDeclarations }],
         },
         callbacks: {
-          onmessage: (message: LiveServerMessage) => {
+          onmessage: async (message: LiveServerMessage) => {
             const content = message.serverContent;
             if (content?.interrupted && streamSid && twilioWs.readyState === WebSocket.OPEN) {
               twilioWs.send(JSON.stringify({ event: 'clear', streamSid }));
@@ -4232,11 +4669,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
               }
             }
             if (message.toolCall?.functionCalls?.length) {
-              const functionResponses = message.toolCall.functionCalls.map((call) => {
-                const { result, log } = executeSolarTool(
+              const functionResponses = [];
+              for (const call of message.toolCall.functionCalls) {
+                const args = (call.args ?? {}) as Record<string, unknown>;
+                const { result, log } = await executeSolarTool(
                   call.name ?? 'unknown',
-                  (call.args ?? {}) as Record<string, unknown>,
-                  'twilio_pstn'
+                  args,
+                  'twilio_pstn',
+                  tenantId
                 );
                 if (call.name === 'lookup_site_telemetry' && (result as { found?: boolean }).found) {
                   const foundSite = (result as { site: SolarSite }).site;
@@ -4244,12 +4684,21 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
                   sessionRecord.siteId = foundSite.siteId;
                   sessionRecord.language = foundSite.preferredLanguage.toUpperCase();
                 }
-                if (call.name === 'schedule_technician_dispatch') {
+                if (call.name === 'schedule_technician_dispatch' && (result as { ok?: boolean }).ok) {
                   sessionRecord.outcome = 'dispatched';
                   sessionRecord.summary = log.resultSummary;
+                } else if (
+                  call.name === 'run_remote_inverter_command' &&
+                  (result as { ok?: boolean }).ok &&
+                  args.command !== 'read_dc_string_balance'
+                ) {
+                  hasRemoteResolution = true;
+                  sessionRecord.outcome = 'resolved_remotely';
+                  sessionRecord.estimatedSavingsLabel = '$240 truck roll avoided';
+                  sessionRecord.summary = log.resultSummary;
                 }
-                return { id: call.id, name: call.name, response: result };
-              });
+                functionResponses.push({ id: call.id, name: call.name, response: result });
+              }
               geminiSession?.sendToolResponse({ functionResponses });
             }
           },
@@ -4264,11 +4713,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       try {
         const msg = JSON.parse(raw.toString()) as {
           event: string;
-          start?: { streamSid: string };
+          start?: { streamSid: string; callSid?: string };
           media?: { payload: string };
         };
         if (msg.event === 'start' && msg.start) {
           streamSid = msg.start.streamSid;
+          if (msg.start.callSid && !sessionRecord.twilioCallSid) {
+            sessionRecord.twilioCallSid = msg.start.callSid;
+          }
           geminiSession?.sendRealtimeInput({
             text: 'A caller just connected on the phone line. Greet them per policy and ask for their name or site ID.',
           });
@@ -4286,9 +4738,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     });
 
     twilioWs.on('close', () => {
-      sessionRecord.durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+      if (sessionRecord.durationSec === 0) {
+        sessionRecord.durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+      }
       if (sessionRecord.outcome === 'active') {
-        sessionRecord.outcome = 'resolved_remotely';
+        sessionRecord.outcome = hasRemoteResolution ? 'resolved_remotely' : 'caller_disconnected';
+        if (!hasRemoteResolution) {
+          sessionRecord.estimatedSavingsLabel = 'Caller disconnected before resolution';
+        }
       }
       broadcastState();
       try {

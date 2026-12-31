@@ -470,6 +470,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
       const data = (await res.json()) as {
         reply?: string;
         executedTools?: ToolExecutionLog[];
+        providerMode?: 'twilio_live' | 'simulated_demo';
         error?: string;
       };
       const nowLabel = new Date().toLocaleTimeString('en-US', {
@@ -487,11 +488,22 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
           toolLog: t,
         });
       }
-      if (data.reply) {
+      if (data.error) {
+        additions.push({
+          id: `outbound-err-${Date.now()}`,
+          role: 'agent',
+          text: `[Outbound Trigger Error] ${data.error}`,
+          timestamp: nowLabel,
+        });
+      } else if (data.reply) {
+        const prefix =
+          data.providerMode === 'twilio_live'
+            ? `Twilio Live Outbound Call to ${activeSite.customerName}`
+            : `Simulated Outbound Demo for ${activeSite.customerName}`;
         additions.push({
           id: `outbound-${Date.now()}`,
           role: 'agent',
-          text: `[Proactive Outbound Call to ${activeSite.customerName}] ${data.reply}`,
+          text: `[${prefix}] ${data.reply}`,
           timestamp: nowLabel,
         });
       }
@@ -1042,6 +1054,8 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
               <option value="resolved_remotely">Resolved Remotely</option>
               <option value="dispatched">Dispatched</option>
               <option value="escalated">Escalated</option>
+              <option value="caller_disconnected">Caller Disconnected</option>
+              <option value="unresolved">Unresolved</option>
             </select>
             <select
               aria-label="Filter calls by language"
@@ -1158,6 +1172,12 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                         )}
                         {c.outcome === 'escalated' && (
                           <span className="text-slate-800">Whisper Escalated</span>
+                        )}
+                        {c.outcome === 'caller_disconnected' && (
+                          <span className="text-slate-500">Caller Disconnected</span>
+                        )}
+                        {c.outcome === 'unresolved' && (
+                          <span className="text-red-700">Unresolved</span>
                         )}
                         {c.outcome === 'active' && (
                           <span className="text-slate-900">Active Call</span>

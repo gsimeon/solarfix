@@ -209,7 +209,9 @@ export interface HomeownerSmsRecap {
   language: string;
   message: string;
   englishSummary?: string;
-  deliveryStatus: 'sent' | 'simulated';
+  deliveryStatus: 'queued' | 'sent' | 'delivered' | 'failed' | 'simulated';
+  providerSid?: string;
+  providerError?: string;
 }
 
 export interface StormOutageState {
@@ -241,10 +243,18 @@ export interface CallSessionRecord {
     | 'proactive_outbound'
     | 'twilio_whatsapp'
     | 'human_handoff';
-  outcome: 'resolved_remotely' | 'dispatched' | 'escalated' | 'active';
+  outcome:
+    | 'resolved_remotely'
+    | 'dispatched'
+    | 'escalated'
+    | 'active'
+    | 'caller_disconnected'
+    | 'unresolved';
   durationSec: number;
   estimatedSavingsLabel: string;
   summary: string;
+  twilioCallSid?: string;
+  providerMode?: 'twilio_live' | 'simulated_demo';
   recordingAvailable?: boolean;
   recordingUrl?: string;
   recordingFormat?: string;

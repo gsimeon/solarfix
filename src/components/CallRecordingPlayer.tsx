@@ -748,7 +748,15 @@ export const CallRecordingPlayer: React.FC<CallRecordingPlayerProps> = ({
               Homeowner SMS Recap · {session.smsRecap.id}
             </span>
             <span className="font-mono text-[11px] text-slate-500">
-              {redactPii ? maskPii(session.smsRecap.recipientPhone) : session.smsRecap.recipientPhone} · Sent {session.smsRecap.sentAt} ({session.smsRecap.language})
+              {redactPii ? maskPii(session.smsRecap.recipientPhone) : session.smsRecap.recipientPhone} ·{' '}
+              {session.smsRecap.deliveryStatus === 'simulated'
+                ? 'Simulated Demo'
+                : session.smsRecap.deliveryStatus === 'failed'
+                  ? 'Delivery Failed'
+                  : session.smsRecap.deliveryStatus === 'queued'
+                    ? 'Twilio Queued'
+                    : 'Twilio Sent'}{' '}
+              {session.smsRecap.sentAt} ({session.smsRecap.language})
             </span>
           </div>
           <p className="text-slate-800 leading-relaxed">
