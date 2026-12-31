@@ -2,9 +2,9 @@ services:
   - type: web
     name: solarfix-voice
     runtime: node
-    plan: free
+    plan: free # Note: free tier uses ephemeral disk; mount a persistent disk at SOLARFIX_DATA_DIR or migrate to PostgreSQL for durable production state.
     region: frankfurt
-    buildCommand: npm install --include=dev && npm run build:render
+    buildCommand: npm ci --include=dev && npm run build:render
     startCommand: npm run start:render
     healthCheckPath: /api/health
     autoDeploy: true

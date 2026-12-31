@@ -177,6 +177,9 @@ function loadStateFromDisk(): PersistedState {
 }
 
 let state: PersistedState = loadStateFromDisk();
+let persistenceHealthy = true;
+let lastPersistError: string | null = null;
+let lastPersistedAt: string | null = null;
 
 function persistState() {
   try {
@@ -186,8 +189,13 @@ function persistState() {
     const tmpFile = `${STATE_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf-8');
     fs.renameSync(tmpFile, STATE_FILE);
-  } catch {
-    // Non-fatal in read-only sandboxes
+    persistenceHealthy = true;
+    lastPersistError = null;
+    lastPersistedAt = new Date().toISOString();
+  } catch (err) {
+    persistenceHealthy = false;
+    lastPersistError = err instanceof Error ? err.message : 'Unable to persist operational state.';
+    console.error(`[SolarFix] State persistence failed (${STATE_FILE}): ${lastPersistError}`);
   }
 }
 
@@ -623,10 +631,24 @@ function buildSwitchboardWave(sites: SolarSite[]): SwitchboardCaller[] {
   });
 }
 
+function getTenantRegion(tenantScope: string): SolarSite['region'] | null {
+  const site = state.sites.find((s) => s.tenantId === tenantScope);
+  if (site) return site.region;
+  const map: Record<string, SolarSite['region']> = {
+    'EPC-NA': 'NA',
+    'EPC-EU': 'EU',
+    'EPC-LATAM': 'LATAM',
+    'EPC-MENA': 'MENA',
+    'EPC-APAC': 'APAC',
+  };
+  return map[tenantScope] ?? null;
+}
+
 function getOperationalState(tenantScope = 'EPC-ALL') {
   const isAll = !tenantScope || tenantScope === 'EPC-ALL';
   const scopedSites = isAll ? state.sites : state.sites.filter((s) => s.tenantId === tenantScope);
   const allowedSiteIds = new Set(scopedSites.map((s) => s.siteId));
+  const allowedConnectorIds = new Set(scopedSites.map((s) => s.oemConnectorId));
   const scopedTickets = isAll
     ? state.tickets
     : state.tickets.filter((t) => t.tenantId === tenantScope);
@@ -642,6 +664,23 @@ function getOperationalState(tenantScope = 'EPC-ALL') {
   const scopedSwitchboard = isAll
     ? state.switchboardQueue
     : state.switchboardQueue.filter((c) => c.tenantId === tenantScope);
+  const scopedToolLogs = isAll
+    ? state.toolLogs
+    : state.toolLogs.filter((l) => l.tenantId === tenantScope);
+  const scopedConnectors = isAll
+    ? state.oemConnectors
+    : state.oemConnectors.filter((c) => allowedConnectorIds.has(c.id));
+  const scopedInventory = isAll
+    ? state.vanInventory
+    : state.vanInventory.filter((i) => i.tenantId === tenantScope);
+  const tenantRegion = isAll ? null : getTenantRegion(tenantScope);
+  const scopedStormSurge =
+    isAll ||
+    !state.stormSurge.active ||
+    state.stormSurge.region === 'ALL' ||
+    (tenantRegion !== null && state.stormSurge.region === tenantRegion)
+      ? state.stormSurge
+      : { ...DEFAULT_STORM_SURGE };
   const scopedTenants = isAll
     ? EPC_TENANTS
     : EPC_TENANTS.filter((t) => t.tenantId === tenantScope);
@@ -649,15 +688,15 @@ function getOperationalState(tenantScope = 'EPC-ALL') {
   return {
     sites: scopedSites,
     tickets: scopedTickets,
-    toolLogs: state.toolLogs.slice(0, 30),
+    toolLogs: scopedToolLogs.slice(0, 30),
     callSessions: scopedCalls.slice(0, 20),
     handoffs: scopedHandoffs.slice(0, 15),
-    oemConnectors: state.oemConnectors,
+    oemConnectors: scopedConnectors,
     whatsappMessages: scopedWhatsapp.slice(0, 40),
     compliance: state.compliance,
-    stormSurge: state.stormSurge,
+    stormSurge: scopedStormSurge,
     switchboardQueue: scopedSwitchboard.slice(0, 20),
-    vanInventory: state.vanInventory,
+    vanInventory: scopedInventory,
     tenants: scopedTenants,
     analytics: computeAnalytics(isAll ? 'EPC-ALL' : tenantScope),
     stormPriorityQueue: computeStormPriorityQueue(scopedSites),
@@ -668,6 +707,7 @@ function getOperationalState(tenantScope = 'EPC-ALL') {
         process.env.TWILIO_AUTH_TOKEN &&
         process.env.TWILIO_PHONE_NUMBER
     ),
+    persistenceHealthy,
     appUrl: process.env.APP_URL || '',
   };
 }
@@ -1000,6 +1040,9 @@ async function executeSolarTool(
         gridVoltageV: site.gridVoltageV,
         gridFrequencyHz: site.gridFrequencyHz,
         batterySocPct: site.batterySocPct,
+        recoveryStatus: 'diagnostic_completed',
+        executionMode: 'simulated_demo',
+        physicallyVerified: false,
       };
       resultSummary = `Read strings on ${site.siteId}: S1=${site.dcString1V}V, S2=${site.dcString2V}V (${site.gridFrequencyHz}Hz)`;
     } else if (
@@ -1015,6 +1058,9 @@ async function executeSolarTool(
       result = {
         ok: false,
         blockedBySafetyPolicy: true,
+        recoveryStatus: 'technician_required',
+        executionMode: 'simulated_demo',
+        physicallyVerified: false,
         reason: `Remote ${command} blocked for ${site.activeFaultCode} by ${ruleRef} safety policy. Certified technician inspection required.`,
       };
       resultSummary = `Blocked remote ${command} on ${site.siteId} (${ruleRef} safety gate)`;
@@ -1024,7 +1070,7 @@ async function executeSolarTool(
       site.status = 'online';
       site.gridVoltageV = site.region === 'NA' ? 241.4 : 231.2;
       site.offlineHours = 0;
-      site.lastTelemetryAt = 'Just now';
+      site.lastTelemetryAt = 'Just now (simulated demo)';
 
       const resolvedTicket: DispatchTicket = {
         id: `TKT-${Math.floor(9100 + Math.random() * 899)}`,
@@ -1033,11 +1079,11 @@ async function executeSolarTool(
         customerName: site.customerName,
         phone: site.phone,
         faultCode: previousFault || 'CHECK',
-        issueSummary: `Simulated demo OEM recovery for ${previousFault || 'fault'} via ${command} (${site.gridStandard}). Connect live OEM adapter for hardware control.`,
+        issueSummary: `Simulated demo recovery for ${previousFault || 'fault'} via ${command} (${site.gridStandard}). No physical inverter command was transmitted.`,
         priority: 'resolved_remotely',
         status: 'resolved_by_voice',
-        assignedTechnician: 'Auto-Resolved (Simulated OEM Demo)',
-        scheduledWindow: 'Completed',
+        assignedTechnician: 'Simulated Demo (No Hardware Action)',
+        scheduledWindow: 'Simulated',
         warrantyCovered: true,
         createdAt: 'Just now',
         channel,
@@ -1053,10 +1099,13 @@ async function executeSolarTool(
         gridVoltageV: site.gridVoltageV,
         ticketId: resolvedTicket.id,
         oemControlMode: 'simulated_demo',
+        executionMode: 'simulated_demo',
+        recoveryStatus: 'simulated_recovery',
+        physicallyVerified: false,
         disclaimer:
-          'Telemetry updated in local operational state; connect a live OEM inverter adapter for physical hardware actuation.',
+          'Simulated recovery only: local demo telemetry updated without transmitting a physical command to the inverter. Connect a live OEM adapter for hardware confirmation.',
       };
-      resultSummary = `Executed ${command} on ${site.siteId} (demo telemetry) · Online (${site.gridVoltageV}V) · ${resolvedTicket.id}`;
+      resultSummary = `Simulated ${command} on ${site.siteId} (demo only, not physically verified) · ${resolvedTicket.id}`;
     }
   } else if (name === 'schedule_technician_dispatch') {
     const siteId = String(args.siteId ?? '').trim().toUpperCase();
@@ -1142,8 +1191,17 @@ async function executeSolarTool(
     }
   }
 
+  const targetSiteForTenant = args.siteId
+    ? state.sites.find((s) => s.siteId.toUpperCase() === String(args.siteId).trim().toUpperCase())
+    : undefined;
+  const resolvedLogTenantId =
+    (result as { site?: SolarSite }).site?.tenantId ??
+    targetSiteForTenant?.tenantId ??
+    callerTenantId;
+
   const log: ToolExecutionLog = {
     id: `TOOL-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+    tenantId: resolvedLogTenantId,
     timestamp: new Date().toLocaleTimeString('en-US', {
       hour: '2-digit',
       minute: '2-digit',
@@ -1153,6 +1211,8 @@ async function executeSolarTool(
     args,
     resultSummary,
     latencyMs: Math.max(12, Date.now() - startedAt + Math.floor(Math.random() * 24)),
+    recoveryStatus: (result as { recoveryStatus?: ToolExecutionLog['recoveryStatus'] }).recoveryStatus,
+    executionMode: (result as { executionMode?: ToolExecutionLog['executionMode'] }).executionMode,
   };
 
   state.toolLogs = [log, ...state.toolLogs].slice(0, 50);
@@ -2455,13 +2515,16 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({
-      status: 'ok',
+      status: persistenceHealthy ? 'ok' : 'degraded',
       service: 'SolarFix Voice Global',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       authEnabled: true,
       needsSetup: needsFirstRunSetup(),
       apiKeyProtectionEnabled: Boolean(configuredApiKey),
       twilioSignatureEnforced: isTwilioVerificationEnforced(),
+      persistenceHealthy,
+      lastPersistedAt,
+      persistenceError: persistenceHealthy ? null : lastPersistError,
     });
   });
 
@@ -3159,6 +3222,7 @@ Provide:
       state.toolLogs = [
         {
           id: `TOOL-${Date.now()}`,
+          tenantId: session.tenantId,
           timestamp: new Date().toLocaleTimeString('en-US', {
             hour: '2-digit',
             minute: '2-digit',
@@ -3182,15 +3246,28 @@ Provide:
     }
   });
 
-  // Live Storm-Surge Outage Queue & Triage Prioritization
+  // Live Storm-Surge Outage Queue & Triage Prioritization (tenant-scoped)
   app.get('/api/storm-surge', (_req, res) => {
+    const auth = getAuth(res);
+    const scopedSites =
+      auth.tenantScope === 'EPC-ALL'
+        ? state.sites
+        : state.sites.filter((s) => s.tenantId === auth.tenantScope);
+    const tenantRegion = auth.tenantScope === 'EPC-ALL' ? null : getTenantRegion(auth.tenantScope);
+    const visibleSurge =
+      auth.tenantScope === 'EPC-ALL' ||
+      !state.stormSurge.active ||
+      state.stormSurge.region === 'ALL' ||
+      (tenantRegion !== null && state.stormSurge.region === tenantRegion)
+        ? state.stormSurge
+        : { ...DEFAULT_STORM_SURGE };
     res.json({
-      stormSurge: state.stormSurge,
-      priorityQueue: computeStormPriorityQueue(state.sites),
+      stormSurge: visibleSurge,
+      priorityQueue: computeStormPriorityQueue(scopedSites),
     });
   });
 
-  app.post('/api/storm-surge/trigger', (req, res) => {
+  app.post('/api/storm-surge/trigger', requireRoles('platform_admin'), (req, res) => {
     const preset = String(req.body?.preset || 'global');
     const stormMeta: Record<string, { name: string; region: StormOutageState['region'] }> = {
       na: { name: 'Southwest Heatwave Grid Surge', region: 'NA' },
@@ -3254,6 +3331,7 @@ Provide:
     state.toolLogs = [
       {
         id: `TOOL-${Date.now()}`,
+        tenantId: getAuth(res).tenantScope,
         timestamp: new Date().toLocaleTimeString('en-US', {
           hour: '2-digit',
           minute: '2-digit',
@@ -3276,7 +3354,7 @@ Provide:
     });
   });
 
-  app.post('/api/storm-surge/dispatch-wave', (req, res) => {
+  app.post('/api/storm-surge/dispatch-wave', requireRoles('platform_admin'), (req, res) => {
     const count = Math.max(1, Math.min(5, Number(req.body?.count) || 3));
     const queue = computeStormPriorityQueue(state.sites).slice(0, count);
     const createdCalls: CallSessionRecord[] = [];
@@ -3284,6 +3362,7 @@ Provide:
 
     for (const item of queue) {
       const s = item.site;
+      const isUnsafe = s.activeFaultCode === 'B-114' || Boolean(s.activeFaultCode && FAULT_CATALOG[s.activeFaultCode]?.requiresCertifiedTech);
       const callRecord: CallSessionRecord = {
         id: `SURGE-${Math.floor(100 + Math.random() * 899)}`,
         tenantId: s.tenantId,
@@ -3292,27 +3371,32 @@ Provide:
         siteId: s.siteId,
         language: s.preferredLanguage.toUpperCase(),
         channel: 'proactive_outbound',
-        outcome: s.activeFaultCode === 'B-114' ? 'dispatched' : 'resolved_remotely',
-        durationSec: s.activeFaultCode === 'B-114' ? 84 : 62,
-        estimatedSavingsLabel:
-          s.activeFaultCode === 'B-114' ? 'Urgent HV tech queued' : '$240 truck roll avoided',
-        summary: `Storm triage wave (score ${item.priorityScore}/100): ${item.reasons[0] ?? 'Proactive outreach completed'}.`,
+        outcome: isUnsafe ? 'dispatched' : 'simulated_recovery',
+        recoveryStatus: isUnsafe ? 'technician_required' : 'simulated_recovery',
+        executionMode: 'simulated_demo',
+        providerMode: 'simulated_demo',
+        durationSec: isUnsafe ? 84 : 62,
+        estimatedSavingsLabel: isUnsafe
+          ? 'Urgent HV tech queued'
+          : 'Est. $240 truck roll (simulated demo)',
+        summary: `Storm triage demo wave (score ${item.priorityScore}/100): ${item.reasons[0] ?? 'Proactive demo outreach completed'}.`,
       };
       state.callSessions = [callRecord, ...state.callSessions];
       createdCalls.push(callRecord);
 
-      if (s.activeFaultCode !== 'B-114') {
+      if (!isUnsafe) {
         s.activeFaultCode = null;
         s.status = 'online';
         s.gridVoltageV = s.region === 'NA' ? 240.0 : 230.2;
         s.offlineHours = 0;
-        s.lastTelemetryAt = 'Just now';
+        s.lastTelemetryAt = 'Just now (simulated demo)';
       }
     }
 
     state.toolLogs = [
       {
         id: `TOOL-${Date.now()}`,
+        tenantId: getAuth(res).tenantScope,
         timestamp: new Date().toLocaleTimeString('en-US', {
           hour: '2-digit',
           minute: '2-digit',
@@ -3320,8 +3404,10 @@ Provide:
         }),
         toolName: 'storm_proactive_wave',
         args: { count: createdCalls.length, sites: queue.map((q) => q.site.siteId) },
-        resultSummary: `Placed ${createdCalls.length} prioritized outbound voice calls during storm surge`,
+        resultSummary: `Simulated ${createdCalls.length} prioritized outbound voice calls during storm surge`,
         latencyMs: 54,
+        recoveryStatus: 'simulated_recovery' as const,
+        executionMode: 'simulated_demo' as const,
       },
       ...state.toolLogs,
     ].slice(0, 50);
@@ -3336,7 +3422,7 @@ Provide:
     });
   });
 
-  app.post('/api/storm-surge/clear', (_req, res) => {
+  app.post('/api/storm-surge/clear', requireRoles('platform_admin'), (_req, res) => {
     state.sites = structuredClone(INITIAL_SOLAR_SITES);
     state.stormSurge = { ...DEFAULT_STORM_SURGE };
     broadcastState();
@@ -3383,6 +3469,9 @@ Provide:
     const rawPriority = String(body.priority || 'standard');
     const priority: DispatchTicket['priority'] =
       rawPriority === 'urgent' || rawPriority === 'resolved_remotely' ? rawPriority : 'standard';
+    const assignedTechRaw =
+      typeof body.assignedTechnician === 'string' ? body.assignedTechnician.trim().slice(0, 80) : '';
+    const hasAssignedTech = Boolean(assignedTechRaw);
     const newTicket: DispatchTicket = {
       id: `TKT-${Math.floor(9100 + Math.random() * 899)}`,
       tenantId,
@@ -3393,7 +3482,8 @@ Provide:
       issueSummary: String(body.issueSummary || 'Operator scheduled field check').trim().slice(0, 400),
       priority,
       status: 'scheduled',
-      assignedTechnician: String(body.assignedTechnician || 'Maya Lin (Master Solar Tech)').trim().slice(0, 80),
+      dispatchStatus: hasAssignedTech ? 'assigned' : 'requested',
+      assignedTechnician: hasAssignedTech ? assignedTechRaw : 'Unassigned',
       scheduledWindow: String(body.scheduledWindow || 'Tomorrow 9:00 AM - 11:00 AM').trim().slice(0, 64),
       warrantyCovered: true,
       createdAt: 'Just now',
@@ -3404,10 +3494,26 @@ Provide:
     res.json({ ticket: newTicket });
   });
 
+  const ALLOWED_DISPATCH_TRANSITIONS: Record<string, string[]> = {
+    requested: ['assigned', 'accepted', 'rejected', 'cancelled', 'failed'],
+    assigned: ['accepted', 'rejected', 'cancelled', 'failed'],
+    accepted: ['en_route', 'cancelled', 'failed'],
+    en_route: ['arrived', 'cancelled', 'failed'],
+    arrived: ['completed', 'failed'],
+    completed: [],
+    rejected: [],
+    cancelled: [],
+    failed: [],
+  };
+
   app.patch('/api/tickets/:id', requireRoles('platform_admin', 'epc_admin', 'dispatcher', 'field_tech'), (req, res) => {
     const auth = getAuth(res);
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, dispatchStatus, assignedTechnician } = (req.body ?? {}) as {
+      status?: DispatchTicket['status'];
+      dispatchStatus?: string;
+      assignedTechnician?: string;
+    };
     const target = state.tickets.find((t) => t.id === id);
     if (!target) {
       res.status(404).json({ error: 'Ticket not found' });
@@ -3416,6 +3522,33 @@ Provide:
     if (!canAccessTenant(auth, target.tenantId)) {
       res.status(403).json({ error: 'Cross-tenant ticket modification denied.' });
       return;
+    }
+    if (typeof dispatchStatus === 'string') {
+      if (!(dispatchStatus in ALLOWED_DISPATCH_TRANSITIONS)) {
+        res.status(400).json({ error: `Invalid dispatchStatus "${dispatchStatus}".` });
+        return;
+      }
+      const current = target.dispatchStatus ?? 'assigned';
+      const allowedNext = ALLOWED_DISPATCH_TRANSITIONS[current] ?? [];
+      if (dispatchStatus !== current && !allowedNext.includes(dispatchStatus)) {
+        res.status(400).json({
+          error: `Cannot transition dispatch from "${current}" to "${dispatchStatus}".`,
+        });
+        return;
+      }
+      target.dispatchStatus = dispatchStatus as DispatchTicket['dispatchStatus'];
+      if (dispatchStatus === 'assigned' && assignedTechnician?.trim()) {
+        target.assignedTechnician = assignedTechnician.trim().slice(0, 80);
+      }
+      if (dispatchStatus === 'accepted' && !target.technicianAcknowledgedAt) {
+        target.technicianAcknowledgedAt = new Date().toISOString();
+      }
+      if (dispatchStatus === 'completed') {
+        target.status = 'completed';
+        if (!target.completedAt) {
+          target.completedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        }
+      }
     }
     if (
       status === 'scheduled' ||
@@ -3485,11 +3618,13 @@ Provide:
     state.toolLogs = [
       {
         id: `log-${Date.now()}`,
+        tenantId: target.tenantId,
         timestamp: new Date().toLocaleTimeString(),
         toolName: 'field_tech_signoff',
         args: { ticketId: target.id, siteId: target.siteId, safetyVerified: target.safetyVerified },
         resultSummary: `Closed ${target.id} — ${target.siteId} ${target.safetyVerified ? 'restored online' : 'awaiting safety sign-off'}.`,
         latencyMs: 64,
+        recoveryStatus: target.safetyVerified ? 'physically_verified' : 'technician_required',
       },
       ...state.toolLogs,
     ];
@@ -3497,9 +3632,18 @@ Provide:
     res.json({ ok: true, ticket: target, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
-  // Predictive Failure Risk Scoring endpoint
+  // Predictive Failure Risk Scoring endpoint (tenant-scoped)
   app.get('/api/predictive-risks', (_req, res) => {
-    res.json({ predictiveRisks: computePredictiveRiskScores(state.sites, state.tickets) });
+    const auth = getAuth(res);
+    const scopedSites =
+      auth.tenantScope === 'EPC-ALL'
+        ? state.sites
+        : state.sites.filter((s) => s.tenantId === auth.tenantScope);
+    const scopedTickets =
+      auth.tenantScope === 'EPC-ALL'
+        ? state.tickets
+        : state.tickets.filter((t) => t.tenantId === auth.tenantScope);
+    res.json({ predictiveRisks: computePredictiveRiskScores(scopedSites, scopedTickets) });
   });
 
   // Multi-Caller Switchboard Queue Simulation endpoints
@@ -3875,7 +4019,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     'apac-south',
     'jp-east',
   ]);
-  app.patch('/api/compliance', requireRoles('platform_admin', 'epc_admin'), (req, res) => {
+  app.patch('/api/compliance', requireRoles('platform_admin'), (req, res) => {
     const patch = (req.body ?? {}) as Record<string, unknown>;
     if (typeof patch.announceRecordingConsent === 'boolean') {
       state.compliance.announceRecordingConsent = patch.announceRecordingConsent;
@@ -3896,24 +4040,33 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     res.json({ compliance: state.compliance });
   });
 
-  // OEM Telemetry Connector Sync
+  // OEM Telemetry Connector Sync (tenant-scoped)
   app.post('/api/oem/sync', requireRoles('platform_admin', 'epc_admin', 'dispatcher'), (req, res) => {
+    const auth = getAuth(res);
     const { connectorId } = req.body as { connectorId?: string };
     const connector = state.oemConnectors.find((c) => c.id === connectorId);
     if (!connector) {
       res.status(404).json({ error: 'OEM connector not found' });
       return;
     }
+    const accessibleSites = state.sites.filter(
+      (s) =>
+        s.oemConnectorId === connector.id &&
+        (auth.tenantScope === 'EPC-ALL' || s.tenantId === auth.tenantScope)
+    );
+    if (auth.tenantScope !== 'EPC-ALL' && accessibleSites.length === 0) {
+      res.status(403).json({ error: 'Cross-tenant access denied for OEM connector.' });
+      return;
+    }
     connector.lastSyncAt = 'Just now';
     connector.status = 'connected';
-    for (const s of state.sites) {
-      if (s.oemConnectorId === connector.id) {
-        s.lastTelemetryAt = 'Just now';
-      }
+    for (const s of accessibleSites) {
+      s.lastTelemetryAt = 'Just now';
     }
     state.toolLogs = [
       {
         id: `TOOL-${Date.now()}`,
+        tenantId: auth.tenantScope,
         timestamp: new Date().toLocaleTimeString('en-US', {
           hour: '2-digit',
           minute: '2-digit',
@@ -3921,7 +4074,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         }),
         toolName: `oem_sync:${connector.id}`,
         args: { vendor: connector.vendor },
-        resultSummary: `Synced ${connector.managedSites} fleet sites via ${connector.apiProtocol}`,
+        resultSummary: `Synced ${accessibleSites.length} tenant site(s) via ${connector.apiProtocol}`,
         latencyMs: 42,
       },
       ...state.toolLogs,
@@ -3929,6 +4082,48 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     broadcastState();
     res.json({ ok: true, connector });
   });
+
+  // Authoritative allowlisted remote command endpoint (tenant-scoped & safety-gate enforced)
+  app.post(
+    '/api/tools/run-command',
+    requireRoles('platform_admin', 'epc_admin', 'dispatcher'),
+    async (req, res) => {
+      const auth = getAuth(res);
+      const siteId = String(req.body?.siteId ?? '').trim().toUpperCase();
+      const command = String(req.body?.command ?? '').trim();
+      if (!siteId || !command) {
+        res.status(400).json({ error: 'siteId and command are required.' });
+        return;
+      }
+      if (!ALLOWED_REMOTE_COMMANDS.has(command)) {
+        res.status(400).json({
+          ok: false,
+          error: `Unsupported command "${command}". Allowed: ${Array.from(ALLOWED_REMOTE_COMMANDS).join(', ')}.`,
+        });
+        return;
+      }
+      const targetSite = state.sites.find((s) => s.siteId.toUpperCase() === siteId);
+      if (!targetSite) {
+        res.status(404).json({ ok: false, error: `Site ${siteId} not found.` });
+        return;
+      }
+      if (!canAccessTenant(auth, targetSite.tenantId)) {
+        res.status(403).json({ ok: false, error: 'Cross-tenant access denied for site.' });
+        return;
+      }
+      const { result, log } = await executeSolarTool(
+        'run_remote_inverter_command',
+        { siteId: targetSite.siteId, command },
+        'operator',
+        auth.tenantScope
+      );
+      if ((result as { blockedBySafetyPolicy?: boolean }).blockedBySafetyPolicy) {
+        res.status(409).json({ ...result, log });
+        return;
+      }
+      res.status((result as { ok?: boolean }).ok ? 200 : 400).json({ ...result, log });
+    }
+  );
 
   // Warranty Claim Packet Export (enriched with linked call session, QA audit & SMS recap)
   app.get('/api/warranty-packet/:siteId', (req, res) => {
@@ -4446,18 +4641,30 @@ ${paramLines.join('\n')}
     }
   });
 
-  // Van Parts Inventory Management
+  // Van Parts Inventory Management (tenant-scoped)
   app.get('/api/inventory', (_req, res) => {
-    res.json({ items: state.vanInventory });
+    const auth = getAuth(res);
+    const items =
+      auth.tenantScope === 'EPC-ALL'
+        ? state.vanInventory
+        : state.vanInventory.filter((i) => i.tenantId === auth.tenantScope);
+    res.json({ items });
   });
 
-  app.post('/api/inventory', (req, res) => {
-    const { sku, partName, category, truckId, quantity, minStock, unitCostUsd, compatibleBrands } =
+  app.post('/api/inventory', requireRoles('platform_admin', 'epc_admin', 'dispatcher'), (req, res) => {
+    const auth = getAuth(res);
+    const { sku, partName, category, truckId, quantity, minStock, unitCostUsd, compatibleBrands, tenantId } =
       req.body as Partial<VanInventoryItem>;
     if (!sku?.trim() || !partName?.trim()) {
       res.status(400).json({ error: 'SKU and part name are required.' });
       return;
     }
+    const targetTenant =
+      auth.tenantScope === 'EPC-ALL'
+        ? tenantId && VALID_TENANT_IDS.has(tenantId) && tenantId !== 'EPC-ALL'
+          ? tenantId
+          : 'EPC-NA'
+        : auth.tenantScope;
     const validCategories: VanInventoryItem['category'][] = [
       'inverter',
       'breaker',
@@ -4467,6 +4674,7 @@ ${paramLines.join('\n')}
     ];
     const nextItem: VanInventoryItem = {
       id: `INV-${Date.now().toString().slice(-5)}`,
+      tenantId: targetTenant,
       sku: sku.trim().toUpperCase().slice(0, 32),
       partName: partName.trim().slice(0, 80),
       category: category && validCategories.includes(category) ? category : 'connector',
@@ -4478,13 +4686,18 @@ ${paramLines.join('\n')}
     };
     state.vanInventory = [nextItem, ...state.vanInventory];
     broadcastState();
-    res.status(201).json({ ok: true, item: nextItem, state: getOperationalState(getAuth(res).tenantScope) });
+    res.status(201).json({ ok: true, item: nextItem, state: getOperationalState(auth.tenantScope) });
   });
 
-  app.patch('/api/inventory/:id', (req, res) => {
+  app.patch('/api/inventory/:id', requireRoles('platform_admin', 'epc_admin', 'dispatcher', 'field_tech'), (req, res) => {
+    const auth = getAuth(res);
     const item = state.vanInventory.find((i) => i.id === req.params.id);
     if (!item) {
       res.status(404).json({ error: 'Inventory item not found.' });
+      return;
+    }
+    if (auth.tenantScope !== 'EPC-ALL' && item.tenantId !== auth.tenantScope) {
+      res.status(403).json({ error: 'Cross-tenant access denied for inventory item.' });
       return;
     }
     const { delta, quantity, minStock, truckId } = req.body as {
@@ -5384,16 +5597,40 @@ ${paramLines.join('\n')}
                 }
                 if (call.name === 'schedule_technician_dispatch' && (result as { ok?: boolean }).ok) {
                   sessionRecord.outcome = 'dispatched';
+                  sessionRecord.recoveryStatus = 'technician_required';
                   sessionRecord.summary = log.resultSummary;
-                } else if (
-                  call.name === 'run_remote_inverter_command' &&
-                  (result as { ok?: boolean }).ok &&
-                  args.command !== 'read_dc_string_balance'
-                ) {
-                  hasRemoteResolution = true;
-                  sessionRecord.outcome = 'resolved_remotely';
-                  sessionRecord.estimatedSavingsLabel = '$240 truck roll avoided';
-                  sessionRecord.summary = log.resultSummary;
+                } else if (call.name === 'run_remote_inverter_command') {
+                  const cmdResult = result as {
+                    ok?: boolean;
+                    blockedBySafetyPolicy?: boolean;
+                    executionMode?: 'simulated_demo' | 'live_oem';
+                    recoveryStatus?: CallSessionRecord['recoveryStatus'];
+                    physicallyVerified?: boolean;
+                  };
+                  if (cmdResult.blockedBySafetyPolicy) {
+                    sessionRecord.recoveryStatus = 'technician_required';
+                    sessionRecord.summary = log.resultSummary;
+                  } else if (cmdResult.ok && args.command === 'read_dc_string_balance') {
+                    if (!sessionRecord.recoveryStatus) {
+                      sessionRecord.recoveryStatus = 'diagnostic_completed';
+                    }
+                  } else if (cmdResult.ok) {
+                    hasRemoteResolution = true;
+                    const isVerifiedHardware =
+                      cmdResult.executionMode === 'live_oem' &&
+                      cmdResult.physicallyVerified === true &&
+                      cmdResult.recoveryStatus === 'physically_verified';
+                    sessionRecord.executionMode = cmdResult.executionMode ?? 'simulated_demo';
+                    sessionRecord.recoveryStatus =
+                      cmdResult.recoveryStatus ?? 'simulated_recovery';
+                    sessionRecord.outcome = isVerifiedHardware
+                      ? 'resolved_remotely'
+                      : 'simulated_recovery';
+                    sessionRecord.estimatedSavingsLabel = isVerifiedHardware
+                      ? '$240 truck roll avoided'
+                      : 'Est. $240 truck roll (simulated demo)';
+                    sessionRecord.summary = log.resultSummary;
+                  }
                 }
 
                 clientWs.send(JSON.stringify({ toolEvent: log }));
@@ -5677,16 +5914,40 @@ ${paramLines.join('\n')}
                   if (call.name === 'schedule_technician_dispatch' && (result as { ok?: boolean }).ok) {
                     hasDispatch = true;
                     sessionRecord.outcome = 'dispatched';
+                    sessionRecord.recoveryStatus = 'technician_required';
                     sessionRecord.summary = log.resultSummary;
-                  } else if (
-                    call.name === 'run_remote_inverter_command' &&
-                    (result as { ok?: boolean }).ok &&
-                    args.command !== 'read_dc_string_balance'
-                  ) {
-                    hasRemoteResolution = true;
-                    sessionRecord.outcome = 'resolved_remotely';
-                    sessionRecord.estimatedSavingsLabel = '$240 truck roll avoided';
-                    sessionRecord.summary = log.resultSummary;
+                  } else if (call.name === 'run_remote_inverter_command') {
+                    const cmdResult = result as {
+                      ok?: boolean;
+                      blockedBySafetyPolicy?: boolean;
+                      executionMode?: 'simulated_demo' | 'live_oem';
+                      recoveryStatus?: CallSessionRecord['recoveryStatus'];
+                      physicallyVerified?: boolean;
+                    };
+                    if (cmdResult.blockedBySafetyPolicy) {
+                      sessionRecord.recoveryStatus = 'technician_required';
+                      sessionRecord.summary = log.resultSummary;
+                    } else if (cmdResult.ok && args.command === 'read_dc_string_balance') {
+                      if (!sessionRecord.recoveryStatus) {
+                        sessionRecord.recoveryStatus = 'diagnostic_completed';
+                      }
+                    } else if (cmdResult.ok) {
+                      hasRemoteResolution = true;
+                      const isVerifiedHardware =
+                        cmdResult.executionMode === 'live_oem' &&
+                        cmdResult.physicallyVerified === true &&
+                        cmdResult.recoveryStatus === 'physically_verified';
+                      sessionRecord.executionMode = cmdResult.executionMode ?? 'simulated_demo';
+                      sessionRecord.recoveryStatus =
+                        cmdResult.recoveryStatus ?? 'simulated_recovery';
+                      sessionRecord.outcome = isVerifiedHardware
+                        ? 'resolved_remotely'
+                        : 'simulated_recovery';
+                      sessionRecord.estimatedSavingsLabel = isVerifiedHardware
+                        ? '$240 truck roll avoided'
+                        : 'Est. $240 truck roll (simulated demo)';
+                      sessionRecord.summary = log.resultSummary;
+                    }
                   }
                   functionResponses.push({ id: call.id, name: call.name, response: result });
                 }

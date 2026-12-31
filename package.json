@@ -15,7 +15,10 @@
     "typecheck": "tsc --noEmit",
     "test": "python3 -m unittest discover -s backend/tests -p \"test_backend_unit.py\" -v",
     "test:security": "tsx --test tests/security.test.ts",
-    "test:twilio": "tsx --test tests/twilio-stream.test.ts"
+    "test:twilio": "tsx --test tests/twilio-stream.test.ts",
+    "test:safety": "tsx --test tests/safety.test.ts",
+    "test:dispatch": "tsx --test tests/dispatch.test.ts",
+    "test:persistence": "tsx --test tests/persistence.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
@@ -38,17 +41,17 @@
     "vite": "^8.3.0",
     "vite-plugin-pwa": "^2.0.0",
     "world-atlas": "^2.0.2",
-    "ws": "^8.23.1"
+    "ws": "8.23.4"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "0.28.2",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

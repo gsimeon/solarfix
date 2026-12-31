@@ -26,7 +26,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install Node dependencies
-        run: npm install --include=dev
+        run: npm ci --include=dev
 
       - name: TypeScript typecheck
         run: npm run typecheck
@@ -42,6 +42,15 @@ jobs:
 
       - name: Twilio Media Streams integration tests
         run: npm run test:twilio
+
+      - name: Safety & recovery integrity tests
+        run: npm run test:safety
+
+      - name: Dispatch lifecycle tests
+        run: npm run test:dispatch
+
+      - name: Persistence & restart tests
+        run: npm run test:persistence
 
       - name: Production build
         run: npm run build:render

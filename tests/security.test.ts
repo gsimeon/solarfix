@@ -226,15 +226,52 @@ describe('SolarFix Sprint 1 security & access control', () => {
       ).json()) as { token: string }
     ).token;
 
-    // EU admin only sees EPC-EU sites on /api/state
+    // Generate NA-scoped tool log and confirm it never leaks to EU admin
+    const naCmd = await fetch(`${BASE_URL}/api/tools/run-command`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ siteId: 'SF-1042', command: 'read_dc_string_balance' }),
+    });
+    assert.equal(naCmd.status, 200);
+
+    // EU admin only sees EPC-EU records across EVERY collection in /api/state
     const euState = (await (
       await fetch(`${BASE_URL}/api/state`, {
         headers: { Authorization: `Bearer ${euAdminToken}` },
       })
-    ).json()) as { sites: Array<{ tenantId: string }>; users?: unknown };
+    ).json()) as {
+      sites: Array<{ tenantId: string; oemConnectorId: string }>;
+      tickets: Array<{ tenantId: string }>;
+      callSessions: Array<{ tenantId: string }>;
+      toolLogs: Array<{ tenantId?: string }>;
+      oemConnectors: Array<{ id: string }>;
+      vanInventory: Array<{ tenantId?: string; id: string }>;
+      switchboardQueue: Array<{ tenantId: string }>;
+      users?: unknown;
+    };
     assert.equal(euState.users, undefined, 'Password hashes/users must never leak in /api/state');
     assert.ok(euState.sites.length > 0);
     assert.ok(euState.sites.every((s) => s.tenantId === 'EPC-EU'));
+    assert.ok(euState.tickets.every((t) => t.tenantId === 'EPC-EU'));
+    assert.ok(euState.callSessions.every((c) => c.tenantId === 'EPC-EU'));
+    assert.ok(euState.switchboardQueue.every((q) => q.tenantId === 'EPC-EU'));
+    assert.ok(
+      euState.toolLogs.every((l) => l.tenantId === 'EPC-EU'),
+      'Tool logs from other tenants must never leak'
+    );
+    const euConnectorIds = new Set(euState.sites.map((s) => s.oemConnectorId));
+    assert.ok(
+      euState.oemConnectors.every((c) => euConnectorIds.has(c.id)),
+      'OEM connectors not linked to tenant sites must never leak'
+    );
+    assert.ok(euState.vanInventory.length > 0);
+    assert.ok(
+      euState.vanInventory.every((i) => i.tenantId === 'EPC-EU'),
+      'Van inventory items from other tenants must never leak'
+    );
 
     // Cross-tenant requests rejected with 403
     const crossOutbound = await fetch(`${BASE_URL}/api/outbound/trigger`, {
@@ -256,6 +293,56 @@ describe('SolarFix Sprint 1 security & access control', () => {
       headers: { Authorization: `Bearer ${euAdminToken}` },
     });
     assert.equal(crossAnalytics.status, 403);
+
+    const crossInventoryPatch = await fetch(`${BASE_URL}/api/inventory/INV-101`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ delta: -1 }),
+    });
+    assert.equal(crossInventoryPatch.status, 403);
+
+    const crossOemSync = await fetch(`${BASE_URL}/api/oem/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ connectorId: 'oem-solaredge' }),
+    });
+    assert.equal(crossOemSync.status, 403);
+
+    const crossCommand = await fetch(`${BASE_URL}/api/tools/run-command`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ siteId: 'SF-1042', command: 'read_dc_string_balance' }),
+    });
+    assert.equal(crossCommand.status, 403);
+
+    const euCompliancePatch = await fetch(`${BASE_URL}/api/compliance`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ enforceNecIecSafetyGate: false }),
+    });
+    assert.equal(euCompliancePatch.status, 403, 'Tenant admins must not disable global safety gate');
+
+    const euStormTrigger = await fetch(`${BASE_URL}/api/storm-surge/trigger`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ preset: 'na' }),
+    });
+    assert.equal(euStormTrigger.status, 403);
 
     // Role escalations and forbidden mutations blocked
     const euReset = await fetch(`${BASE_URL}/api/reset-demo`, {

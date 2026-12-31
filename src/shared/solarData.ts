@@ -76,6 +76,17 @@ export interface FaultDefinition {
 
 export type WorkspaceRole = 'executive' | 'dispatcher' | 'field_tech';
 
+export type DispatchLifecycleStatus =
+  | 'requested'
+  | 'assigned'
+  | 'accepted'
+  | 'en_route'
+  | 'arrived'
+  | 'completed'
+  | 'rejected'
+  | 'cancelled'
+  | 'failed';
+
 export interface DispatchTicket {
   id: string;
   tenantId: string;
@@ -86,6 +97,8 @@ export interface DispatchTicket {
   issueSummary: string;
   priority: 'urgent' | 'standard' | 'resolved_remotely';
   status: 'scheduled' | 'in_triage' | 'resolved_by_voice' | 'completed';
+  dispatchStatus?: DispatchLifecycleStatus;
+  technicianAcknowledgedAt?: string;
   assignedTechnician: string;
   scheduledWindow: string;
   warrantyCovered: boolean;
@@ -150,8 +163,17 @@ export interface AnnotatedPhotoDiagnostic {
   source: 'gemini_vision' | 'diagnostic_overlay';
 }
 
+export type RecoveryStatus =
+  | 'diagnostic_completed'
+  | 'simulated_recovery'
+  | 'command_requested'
+  | 'hardware_confirmed'
+  | 'physically_verified'
+  | 'technician_required';
+
 export interface VanInventoryItem {
   id: string;
+  tenantId?: string;
   sku: string;
   partName: string;
   category: 'inverter' | 'breaker' | 'connector' | 'battery' | 'sensor';
@@ -164,11 +186,14 @@ export interface VanInventoryItem {
 
 export interface ToolExecutionLog {
   id: string;
+  tenantId?: string;
   timestamp: string;
   toolName: string;
   args: Record<string, unknown>;
   resultSummary: string;
   latencyMs: number;
+  recoveryStatus?: RecoveryStatus;
+  executionMode?: 'simulated_demo' | 'live_oem';
 }
 
 export interface CallTranscriptEntry {
@@ -246,6 +271,7 @@ export interface CallSessionRecord {
     | 'human_handoff';
   outcome:
     | 'resolved_remotely'
+    | 'simulated_recovery'
     | 'dispatched'
     | 'escalated'
     | 'active'
@@ -253,6 +279,8 @@ export interface CallSessionRecord {
     | 'technical_failure'
     | 'abandoned'
     | 'unresolved';
+  recoveryStatus?: RecoveryStatus;
+  executionMode?: 'simulated_demo' | 'live_oem';
   durationSec: number;
   estimatedSavingsLabel: string;
   summary: string;
@@ -1236,6 +1264,7 @@ export const JURISDICTION_COMPLIANCE_MATRIX: JurisdictionComplianceRule[] = [
 export const INITIAL_VAN_INVENTORY: VanInventoryItem[] = [
   {
     id: 'INV-101',
+    tenantId: 'EPC-NA',
     sku: 'SE-7600H-SWAP',
     partName: 'SolarEdge HD-Wave 7.6kW Inverter',
     category: 'inverter',
@@ -1247,6 +1276,7 @@ export const INITIAL_VAN_INVENTORY: VanInventoryItem[] = [
   },
   {
     id: 'INV-102',
+    tenantId: 'EPC-NA',
     sku: 'ENP-IQ8P-4PK',
     partName: 'Enphase IQ8+ Microinverter Pack (4x)',
     category: 'inverter',
@@ -1258,6 +1288,7 @@ export const INITIAL_VAN_INVENTORY: VanInventoryItem[] = [
   },
   {
     id: 'INV-103',
+    tenantId: 'EPC-NA',
     sku: 'MC4-HV-PAIR',
     partName: 'MC4 1500V DC Connector Pair',
     category: 'connector',
@@ -1269,6 +1300,7 @@ export const INITIAL_VAN_INVENTORY: VanInventoryItem[] = [
   },
   {
     id: 'INV-104',
+    tenantId: 'EPC-NA',
     sku: 'FUSE-DC-20A',
     partName: '20A gPV Solar String Fuse',
     category: 'breaker',
@@ -1280,6 +1312,7 @@ export const INITIAL_VAN_INVENTORY: VanInventoryItem[] = [
   },
   {
     id: 'INV-105',
+    tenantId: 'EPC-EU',
     sku: 'AC-DISC-60A',
     partName: 'Exterior 60A Fusible AC Disconnect',
     category: 'breaker',
@@ -1291,6 +1324,7 @@ export const INITIAL_VAN_INVENTORY: VanInventoryItem[] = [
   },
   {
     id: 'INV-106',
+    tenantId: 'EPC-EU',
     sku: 'CT-CLAMP-200A',
     partName: 'Zero-Export Split-Core CT Sensor',
     category: 'sensor',

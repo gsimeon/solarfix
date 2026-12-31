@@ -1137,7 +1137,8 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
               className="h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
             >
               <option value="all">All Outcomes</option>
-              <option value="resolved_remotely">Resolved Remotely</option>
+              <option value="resolved_remotely">Verified Remote Resolution</option>
+              <option value="simulated_recovery">Simulated Recovery (Demo)</option>
               <option value="dispatched">Dispatched</option>
               <option value="escalated">Escalated</option>
               <option value="caller_disconnected">Caller Disconnected</option>
@@ -1264,6 +1265,11 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                       <td className="py-3 px-4 text-xs font-medium whitespace-nowrap">
                         {c.outcome === 'resolved_remotely' && (
                           <span className="text-emerald-700">{c.estimatedSavingsLabel}</span>
+                        )}
+                        {c.outcome === 'simulated_recovery' && (
+                          <span className="text-amber-700">
+                            Simulated Recovery · {c.estimatedSavingsLabel}
+                          </span>
                         )}
                         {c.outcome === 'dispatched' && (
                           <span className="text-amber-700">Tech Dispatched</span>
