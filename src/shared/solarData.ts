@@ -59,6 +59,7 @@ export interface SolarSite {
   warrantyActiveUntil: string;
   lastTelemetryAt: string;
   offlineHours?: number;
+  outboundConsent?: boolean;
 }
 
 export interface FaultDefinition {
@@ -249,6 +250,8 @@ export interface CallSessionRecord {
     | 'escalated'
     | 'active'
     | 'caller_disconnected'
+    | 'technical_failure'
+    | 'abandoned'
     | 'unresolved';
   durationSec: number;
   estimatedSavingsLabel: string;

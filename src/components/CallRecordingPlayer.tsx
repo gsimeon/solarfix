@@ -753,9 +753,11 @@ export const CallRecordingPlayer: React.FC<CallRecordingPlayerProps> = ({
                 ? 'Simulated Demo'
                 : session.smsRecap.deliveryStatus === 'failed'
                   ? 'Delivery Failed'
-                  : session.smsRecap.deliveryStatus === 'queued'
-                    ? 'Twilio Queued'
-                    : 'Twilio Sent'}{' '}
+                  : session.smsRecap.deliveryStatus === 'delivered'
+                    ? 'Twilio Delivered'
+                    : session.smsRecap.deliveryStatus === 'queued'
+                      ? 'Twilio Queued'
+                      : 'Twilio Sent'}{' '}
               {session.smsRecap.sentAt} ({session.smsRecap.language})
             </span>
           </div>

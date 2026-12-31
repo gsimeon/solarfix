@@ -137,6 +137,7 @@ export default function App() {
   const [switchboardQueue, setSwitchboardQueue] = useState<SwitchboardCaller[]>([]);
   const [vanInventory, setVanInventory] = useState<VanInventoryItem[]>(INITIAL_VAN_INVENTORY);
   const [geminiConfigured, setGeminiConfigured] = useState(true);
+  const [twilioConfigured, setTwilioConfigured] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [queuedSignOffs, setQueuedSignOffs] = useState<QueuedSignOff[]>([]);
   const [syncingQueue, setSyncingQueue] = useState(false);
@@ -181,6 +182,7 @@ export default function App() {
       switchboardQueue?: SwitchboardCaller[];
       vanInventory?: VanInventoryItem[];
       geminiConfigured?: boolean;
+      twilioConfigured?: boolean;
     }) => {
       if (data.sites) setSites(data.sites);
       if (data.tickets) setTickets(data.tickets);
@@ -201,6 +203,9 @@ export default function App() {
       }
       if (typeof data.geminiConfigured === 'boolean') {
         setGeminiConfigured(data.geminiConfigured);
+      }
+      if (typeof data.twilioConfigured === 'boolean') {
+        setTwilioConfigured(data.twilioConfigured);
       }
     },
     []
@@ -501,6 +506,7 @@ export default function App() {
               toolLogs={toolLogs}
               callSessions={callSessions}
               switchboardQueue={switchboardQueue}
+              twilioConfigured={twilioConfigured}
               voiceState={voiceState}
               onStateRefresh={fetchState}
               onEscalateToHandoff={handleEscalateToHandoff}

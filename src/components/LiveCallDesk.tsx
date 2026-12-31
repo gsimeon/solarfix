@@ -47,6 +47,7 @@ interface LiveCallDeskProps {
   toolLogs: ToolExecutionLog[];
   callSessions: CallSessionRecord[];
   switchboardQueue: SwitchboardCaller[];
+  twilioConfigured?: boolean;
   voiceState: {
     status: VoiceCallStatus;
     errorMessage: string | null;
@@ -116,6 +117,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
   toolLogs,
   callSessions,
   switchboardQueue,
+  twilioConfigured = false,
   voiceState,
   onStateRefresh,
   onEscalateToHandoff,
@@ -139,7 +141,13 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
   const [annotatedDiagnostic, setAnnotatedDiagnostic] = useState<AnnotatedPhotoDiagnostic | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const activeSite = sites.find((s) => s.siteId === selectedSiteId) ?? sites[0];
+  const tenantSites =
+    activeTenant.tenantId === 'EPC-ALL'
+      ? sites
+      : sites.filter((s) => s.tenantId === activeTenant.tenantId);
+  const availableSites = tenantSites.length > 0 ? tenantSites : sites;
+  const activeSite =
+    availableSites.find((s) => s.siteId === selectedSiteId) ?? availableSites[0];
   const isLive = voiceState.status === 'live';
   const isConnecting = voiceState.status === 'connecting';
   const selectedSession =
@@ -465,7 +473,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
       const res = await fetch('/api/outbound/trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ siteId: activeSite.siteId }),
+        body: JSON.stringify({ siteId: activeSite.siteId, tenantId: activeTenant.tenantId }),
       });
       const data = (await res.json()) as {
         reply?: string;
@@ -754,7 +762,12 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
           </div>
 
           {/* Transcript Stream */}
-          <div className="flex-1 p-6 space-y-4 min-h-[300px] max-h-[390px] overflow-y-auto bg-white">
+          <div
+            role="log"
+            aria-live="polite"
+            aria-label="Live call transcript"
+            className="flex-1 p-6 space-y-4 min-h-[300px] max-h-[390px] overflow-y-auto bg-white"
+          >
             {displayedTranscript.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center py-8 px-4">
                 <p className="text-sm font-semibold text-slate-900">
@@ -875,7 +888,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                 onChange={(e) => setSelectedSiteId(e.target.value)}
                 className="h-9 px-3 text-xs font-mono font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
               >
-                {sites.map((s) => (
+                {availableSites.map((s) => (
                   <option key={s.siteId} value={s.siteId}>
                     {s.siteId} · {s.customerName} ({s.region})
                   </option>
@@ -943,7 +956,9 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                 <PhoneOutgoing className="w-3.5 h-3.5 text-amber-400" />
                 {isTriggeringOutbound
                   ? 'Placing Proactive Outbound Call…'
-                  : `Trigger Proactive Outbound Call (${activeSite.preferredLanguage.toUpperCase()})`}
+                  : twilioConfigured
+                    ? `Place Live Twilio Outbound Call (${activeSite.preferredLanguage.toUpperCase()})`
+                    : `Run Simulated Outbound Demo (${activeSite.preferredLanguage.toUpperCase()})`}
               </button>
             )}
 
@@ -1055,6 +1070,8 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
               <option value="dispatched">Dispatched</option>
               <option value="escalated">Escalated</option>
               <option value="caller_disconnected">Caller Disconnected</option>
+              <option value="abandoned">Abandoned / No Answer</option>
+              <option value="technical_failure">Technical Failure</option>
               <option value="unresolved">Unresolved</option>
             </select>
             <select
@@ -1162,6 +1179,16 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                               : c.channel === 'human_handoff'
                                 ? 'Human Handoff'
                                 : 'Browser Gemini Live'}
+                        {c.providerMode === 'twilio_live' && (
+                          <span className="ml-1.5 text-[11px] font-mono text-emerald-700">
+                            · Live
+                          </span>
+                        )}
+                        {c.providerMode === 'simulated_demo' && (
+                          <span className="ml-1.5 text-[11px] font-mono text-amber-700">
+                            · Demo
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-xs font-medium whitespace-nowrap">
                         {c.outcome === 'resolved_remotely' && (
@@ -1175,6 +1202,12 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
                         )}
                         {c.outcome === 'caller_disconnected' && (
                           <span className="text-slate-500">Caller Disconnected</span>
+                        )}
+                        {c.outcome === 'abandoned' && (
+                          <span className="text-slate-500">Abandoned / No Answer</span>
+                        )}
+                        {c.outcome === 'technical_failure' && (
+                          <span className="text-red-700">Technical Failure</span>
                         )}
                         {c.outcome === 'unresolved' && (
                           <span className="text-red-700">Unresolved</span>

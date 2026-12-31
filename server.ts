@@ -937,14 +937,22 @@ async function executeSolarTool(
         batterySocPct: site.batterySocPct,
       };
       resultSummary = `Read strings on ${site.siteId}: S1=${site.dcString1V}V, S2=${site.dcString2V}V (${site.gridFrequencyHz}Hz)`;
-    } else if (site.activeFaultCode === 'B-114' && state.compliance.enforceNecIecSafetyGate) {
+    } else if (
+      site.activeFaultCode &&
+      state.compliance.enforceNecIecSafetyGate &&
+      (site.activeFaultCode === 'B-114' ||
+        FAULT_CATALOG[site.activeFaultCode]?.requiresCertifiedTech ||
+        FAULT_CATALOG[site.activeFaultCode]?.recoverableByHomeowner === false) &&
+      command !== 'read_dc_string_balance'
+    ) {
+      const faultDef = FAULT_CATALOG[site.activeFaultCode];
+      const ruleRef = faultDef?.iecOrNecRule || 'NEC 690.11 / IEC 62109-2';
       result = {
         ok: false,
         blockedBySafetyPolicy: true,
-        reason:
-          'Remote reset blocked by NEC 690.11 / IEC 62109-2 arc-fault safety gate. Certified technician inspection required.',
+        reason: `Remote ${command} blocked for ${site.activeFaultCode} by ${ruleRef} safety policy. Certified technician inspection required.`,
       };
-      resultSummary = `Blocked remote ${command} on ${site.siteId} (NEC/IEC safety gate)`;
+      resultSummary = `Blocked remote ${command} on ${site.siteId} (${ruleRef} safety gate)`;
     } else {
       const previousFault = site.activeFaultCode;
       site.activeFaultCode = null;
@@ -960,10 +968,10 @@ async function executeSolarTool(
         customerName: site.customerName,
         phone: site.phone,
         faultCode: previousFault || 'CHECK',
-        issueSummary: `Cleared ${previousFault || 'fault'} remotely via ${command} (${site.gridStandard}).`,
+        issueSummary: `Simulated demo OEM recovery for ${previousFault || 'fault'} via ${command} (${site.gridStandard}). Connect live OEM adapter for hardware control.`,
         priority: 'resolved_remotely',
         status: 'resolved_by_voice',
-        assignedTechnician: 'Auto-Resolved (SolarFix Voice)',
+        assignedTechnician: 'Auto-Resolved (Simulated OEM Demo)',
         scheduledWindow: 'Completed',
         warrantyCovered: true,
         createdAt: 'Just now',
@@ -1037,6 +1045,9 @@ async function executeSolarTool(
     if (site && !isSiteAccessible(site)) {
       result = { ok: false, error: `Cross-tenant SMS denied for site ${siteId}.` };
       resultSummary = `Blocked cross-tenant SMS for ${site.siteId}`;
+    } else if (!site && callerTenantId && callerTenantId !== 'EPC-ALL') {
+      result = { ok: false, error: `Site ${siteId} not found in tenant ${callerTenantId}.` };
+      resultSummary = `Rejected unknown site SMS ${siteId} for ${callerTenantId}`;
     } else if (!message) {
       result = { ok: false, error: 'SMS message body is required.' };
       resultSummary = `Skipped empty SMS recap for ${siteId || 'unknown'}`;
@@ -1513,6 +1524,8 @@ function verifyTwilioRequestSignature(req: express.Request): boolean {
 const VALID_TENANT_IDS = new Set(EPC_TENANTS.map((t) => t.tenantId));
 const EPHEMERAL_STREAM_SECRET = crypto.randomBytes(32).toString('hex');
 const MAX_CONCURRENT_TWILIO_STREAMS = 12;
+const MAX_CONCURRENT_LIVE_STREAMS = 24;
+const MAX_CONCURRENT_TRANSLATE_STREAMS = 16;
 
 function getStreamTokenSecret(): string {
   return (process.env.TWILIO_AUTH_TOKEN || '').trim() || EPHEMERAL_STREAM_SECRET;
@@ -1618,6 +1631,10 @@ async function sendTwilioSms(
     From: fromE164,
     Body: bodyText.slice(0, 1600),
   });
+  const publicAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (publicAppUrl.startsWith('https://') && !publicAppUrl.includes('localhost')) {
+    params.set('StatusCallback', `${publicAppUrl}/api/twilio/sms-status`);
+  }
   const res = await withTimeout(
     fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
       method: 'POST',
@@ -1768,7 +1785,13 @@ async function startServer() {
       console.warn('[SolarFix] TWILIO_AUTH_TOKEN is unset; Twilio webhook HMAC checks are skipped.');
     }
   }
-  const publicApiPaths = new Set(['/api/health', '/api/twilio/voice', '/api/twilio/whatsapp']);
+  const publicApiPaths = new Set([
+    '/api/health',
+    '/api/twilio/voice',
+    '/api/twilio/whatsapp',
+    '/api/twilio/status',
+    '/api/twilio/sms-status',
+  ]);
   app.use((req, res, next) => {
     if (!configuredApiKey || !req.path.startsWith('/api/') || publicApiPaths.has(req.path)) {
       next();
@@ -3311,11 +3334,44 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       );
       if (session) {
         if (callDuration > 0) session.durationSec = callDuration;
-        if (['busy', 'no-answer', 'failed', 'canceled'].includes(callStatus)) {
-          session.outcome = 'unresolved';
+        if (callStatus === 'failed') {
+          session.outcome = 'technical_failure';
+          session.summary = 'Twilio call failed before completion.';
+        } else if (['busy', 'no-answer', 'canceled'].includes(callStatus)) {
+          session.outcome = 'abandoned';
           session.summary = `Twilio call ${callStatus}.`;
         } else if (callStatus === 'completed' && session.outcome === 'active') {
           session.outcome = 'caller_disconnected';
+        }
+        broadcastState();
+      }
+    }
+    res.status(204).send();
+  });
+
+  // Real Twilio SMS Delivery Status Callback -> update queued/sent/delivered/failed accurately
+  app.post('/api/twilio/sms-status', (req, res) => {
+    if (!verifyTwilioRequestSignature(req)) {
+      res.status(403).type('text/plain').send('Invalid Twilio webhook signature.');
+      return;
+    }
+    const messageSid = String(req.body?.MessageSid || '').trim();
+    const messageStatus = String(req.body?.MessageStatus || '').trim().toLowerCase();
+    const errorMessage = String(req.body?.ErrorMessage || '').trim();
+    if (messageSid) {
+      const session = state.callSessions.find(
+        (c) => c.smsRecap && (c.smsRecap.providerSid === messageSid || c.smsRecap.id === messageSid)
+      );
+      if (session?.smsRecap) {
+        if (messageStatus === 'delivered') {
+          session.smsRecap.deliveryStatus = 'delivered';
+        } else if (messageStatus === 'sent' || messageStatus === 'sending') {
+          session.smsRecap.deliveryStatus = 'sent';
+        } else if (messageStatus === 'failed' || messageStatus === 'undelivered') {
+          session.smsRecap.deliveryStatus = 'failed';
+          if (errorMessage) session.smsRecap.providerError = errorMessage;
+        } else if (messageStatus === 'queued' || messageStatus === 'accepted') {
+          session.smsRecap.deliveryStatus = 'queued';
         }
         broadcastState();
       }
@@ -4001,12 +4057,25 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   // Proactive Outbound Fault Calling Engine (Real Twilio Calls API when configured + public APP_URL; labeled demo fallback otherwise)
   app.post('/api/outbound/trigger', async (req, res) => {
     try {
-      const { siteId } = req.body as { siteId?: string };
+      const { siteId, tenantId: requestedTenantId } = req.body as {
+        siteId?: string;
+        tenantId?: string;
+      };
       const site = siteId
         ? state.sites.find((s) => s.siteId.toUpperCase() === siteId.trim().toUpperCase())
         : state.sites[0];
       if (!site) {
         res.status(404).json({ error: `Site ${siteId} not found.` });
+        return;
+      }
+      if (requestedTenantId && requestedTenantId !== 'EPC-ALL' && site.tenantId !== requestedTenantId) {
+        res.status(403).json({ error: `Cross-tenant outbound trigger denied for site ${site.siteId}.` });
+        return;
+      }
+      if (site.outboundConsent === false) {
+        res.status(403).json({
+          error: `Outbound calling blocked: customer ${site.customerName} (${site.siteId}) has not consented to proactive voice calls.`,
+        });
         return;
       }
       const tenant = EPC_TENANTS.find((t) => t.tenantId === site.tenantId) ?? EPC_TENANTS[0];
@@ -4230,6 +4299,8 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     }
   });
 
+  const server = http.createServer(app);
+
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
     app.use('/api', (_req, res) => {
@@ -4245,7 +4316,9 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: disableHmr ? false : undefined,
+        ws: { server },
+        allowedHosts: true,
+        hmr: !disableHmr,
         watch: disableHmr ? null : {},
       },
       appType: 'spa',
@@ -4253,7 +4326,6 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     app.use(vite.middlewares);
   }
 
-  const server = http.createServer(app);
   const liveWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
   const translateWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
   const twilioWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
@@ -4262,8 +4334,18 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
     if (urlPath === '/live') {
+      if (liveWss.clients.size >= MAX_CONCURRENT_LIVE_STREAMS) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       liveWss.handleUpgrade(request, socket, head, (ws) => liveWss.emit('connection', ws, request));
     } else if (urlPath === '/live-translate') {
+      if (translateWss.clients.size >= MAX_CONCURRENT_TRANSLATE_STREAMS) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       translateWss.handleUpgrade(request, socket, head, (ws) =>
         translateWss.emit('connection', ws, request)
       );
@@ -4286,8 +4368,17 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       );
     } else if (urlPath === '/ws/state') {
       stateWss.handleUpgrade(request, socket, head, (ws) => stateWss.emit('connection', ws, request));
-    } else if (process.env.DISABLE_HMR === 'true') {
-      socket.destroy();
+    } else {
+      const wsProto = request.headers['sec-websocket-protocol'] || '';
+      const isViteWs =
+        process.env.NODE_ENV !== 'production' &&
+        wsProto
+          .split(',')
+          .map((p) => p.trim())
+          .some((p) => p === 'vite-hmr' || p === 'vite-ping');
+      if (!isViteWs) {
+        socket.destroy();
+      }
     }
   });
 
@@ -4546,10 +4637,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         },
       });
     } catch (err) {
+      sessionRecord.outcome = 'technical_failure';
+      sessionRecord.estimatedSavingsLabel = 'Gemini Live connection failed';
+      sessionRecord.summary = safeErrorMessage(err, 'Failed to connect to Gemini Live API.');
+      broadcastState();
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(
           JSON.stringify({
-            error: err instanceof Error ? err.message : 'Failed to connect to Gemini Live API',
+            error: sessionRecord.summary,
           })
         );
         clientWs.close();
@@ -4704,7 +4799,11 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
           },
         },
       });
-    } catch {
+    } catch (err) {
+      sessionRecord.outcome = 'technical_failure';
+      sessionRecord.estimatedSavingsLabel = 'Gemini Live connection failed';
+      sessionRecord.summary = safeErrorMessage(err, 'Failed to connect Twilio stream to Gemini Live.');
+      broadcastState();
       twilioWs.close();
       return;
     }
