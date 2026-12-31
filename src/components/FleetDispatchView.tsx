@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
@@ -133,7 +134,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
   }, [tenantTickets, ticketFilter, searchQuery]);
 
   const handleStatusChange = async (ticketId: string, status: DispatchTicket['status']) => {
-    await fetch(`/api/tickets/${encodeURIComponent(ticketId)}`, {
+    await apiFetch(`/api/tickets/${encodeURIComponent(ticketId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
@@ -146,7 +147,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
     const site = sites.find((s) => s.siteId === newSiteId);
     setSubmitting(true);
     try {
-      await fetch('/api/tickets', {
+      await apiFetch('/api/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -171,7 +172,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
   const handleSyncOem = async (connectorId: string) => {
     setSyncingOemId(connectorId);
     try {
-      await fetch('/api/oem/sync', {
+      await apiFetch('/api/oem/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ connectorId }),
@@ -183,7 +184,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
   };
 
   const handleCompliancePatch = async (patch: Partial<ComplianceSettings>) => {
-    await fetch('/api/compliance', {
+    await apiFetch('/api/compliance', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -195,7 +196,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
     setStormBusy(true);
     setStormNotice(null);
     try {
-      const res = await fetch('/api/storm-surge/trigger', {
+      const res = await apiFetch('/api/storm-surge/trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ preset: stormPreset }),
@@ -216,7 +217,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
     setStormBusy(true);
     setStormNotice(null);
     try {
-      const res = await fetch('/api/storm-surge/dispatch-wave', {
+      const res = await apiFetch('/api/storm-surge/dispatch-wave', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ count: 3 }),
@@ -237,7 +238,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
     setStormBusy(true);
     setStormNotice(null);
     try {
-      await fetch('/api/storm-surge/clear', { method: 'POST' });
+      await apiFetch('/api/storm-surge/clear', { method: 'POST' });
       onRefreshState();
     } finally {
       setStormBusy(false);
@@ -262,7 +263,7 @@ export const FleetDispatchView: React.FC<FleetDispatchViewProps> = ({
     setSchedulingRiskSiteId(risk.site.siteId);
     setRiskNotice(null);
     try {
-      const res = await fetch('/api/tickets', {
+      const res = await apiFetch('/api/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

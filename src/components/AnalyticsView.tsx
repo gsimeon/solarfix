@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Area,
@@ -73,7 +74,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/analytics?tenantId=${encodeURIComponent(activeTenant.tenantId)}`)
+    apiFetch(`/api/analytics?tenantId=${encodeURIComponent(activeTenant.tenantId)}`)
       .then((res) => res.json())
       .then((data: AnalyticsSnapshot) => {
         if (!cancelled) setAnalytics(data);
@@ -204,7 +205,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const handleDownloadSqlite = async () => {
     setDownloadingSql(true);
     try {
-      const res = await fetch('/api/export/sqlite-schema');
+      const res = await apiFetch('/api/export/sqlite-schema');
       if (!res.ok) throw new Error('Could not export SQLite schema.');
       const sqlText = await res.text();
       const blob = new Blob([sqlText], { type: 'application/sql;charset=utf-8' });

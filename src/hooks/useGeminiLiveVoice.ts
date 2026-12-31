@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CallAudioRecorder } from '../lib/callAudioRecorder';
+import { apiFetch, appendAuthQueryParam  } from '../lib/apiAuth';
 import { LanguageCode, ToolExecutionLog } from '../shared/solarData';
 
 export type VoiceCallStatus = 'idle' | 'connecting' | 'live' | 'error';
@@ -308,7 +309,7 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
 
     setIsUploadingRecording(true);
     try {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(activeCallId)}`, {
+      const res = await apiFetch(`/api/recordings/${encodeURIComponent(activeCallId)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -371,7 +372,9 @@ export function useGeminiLiveVoice(onStateDirty?: () => void) {
 
         const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(
-          `${wsProto}//${window.location.host}/live?voice=${encodeURIComponent(chosenVoice)}&language=${encodeURIComponent(chosenLang)}&tenantId=${encodeURIComponent(chosenTenant)}`
+          appendAuthQueryParam(
+            `${wsProto}//${window.location.host}/live?voice=${encodeURIComponent(chosenVoice)}&language=${encodeURIComponent(chosenLang)}&tenantId=${encodeURIComponent(chosenTenant)}`
+          )
         );
         wsRef.current = ws;
 

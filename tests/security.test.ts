@@ -1,0 +1,357 @@
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import WebSocket from 'ws';
+
+const TEST_PORT = 3456;
+const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
+const WS_BASE = `ws://127.0.0.1:${TEST_PORT}`;
+const TWILIO_TOKEN = 'test-twilio-auth-token-sprint1';
+
+let serverProc: ChildProcess | null = null;
+let tempDataDir = '';
+
+function signTwilioWebhook(url: string, params: Record<string, string>, token: string): string {
+  const keys = Object.keys(params).sort();
+  let payload = url;
+  for (const key of keys) {
+    payload += `${key}${params[key]}`;
+  }
+  return crypto.createHmac('sha1', token).update(payload, 'utf8').digest('base64');
+}
+
+async function waitForHealth(): Promise<void> {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const res = await fetch(`${BASE_URL}/api/health`);
+      if (res.ok) return;
+    } catch {
+      // Retry until ready
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error('Test server did not become healthy in time.');
+}
+
+async function connectWsExpectStatus(url: string): Promise<{ status: number; closeCode?: number }> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url);
+    ws.on('unexpected-response', (_req, res) => {
+      resolve({ status: res.statusCode ?? 0 });
+    });
+    ws.on('open', () => {
+      resolve({ status: 101 });
+      ws.close();
+    });
+    ws.on('error', () => {
+      // Handled by unexpected-response / close
+    });
+  });
+}
+
+describe('SolarFix Sprint 1 security & access control', () => {
+  let adminToken = '';
+  let euAdminToken = '';
+  let viewerToken = '';
+
+  before(async () => {
+    tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'solarfix-sec-'));
+    const tsxBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'tsx');
+    serverProc = spawn(tsxBin, ['server.ts', '--port', String(TEST_PORT), '--host', '127.0.0.1'], {
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        PORT: String(TEST_PORT),
+        SOLARFIX_DATA_DIR: tempDataDir,
+        SOLARFIX_ADMIN_EMAIL: '',
+        SOLARFIX_ADMIN_PASSCODE: '',
+        SOLARFIX_API_KEY: '',
+        TWILIO_AUTH_TOKEN: TWILIO_TOKEN,
+        TWILIO_VERIFY_SIGNATURE: 'true',
+        TWILIO_ALLOWED_HOSTS: `127.0.0.1:${TEST_PORT}`,
+        GEMINI_API_KEY: '',
+      },
+      detached: true,
+      stdio: 'ignore',
+    });
+    await waitForHealth();
+  });
+
+  after(() => {
+    if (serverProc?.pid) {
+      try {
+        process.kill(-serverProc.pid, 'SIGTERM');
+      } catch {
+        serverProc.kill('SIGTERM');
+      }
+    }
+    if (tempDataDir && fs.existsSync(tempDataDir)) {
+      fs.rmSync(tempDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unauthenticated REST and WebSocket access with 401', async () => {
+    for (const [method, route] of [
+      ['GET', '/api/state'],
+      ['GET', '/api/analytics'],
+      ['POST', '/api/reset-demo'],
+      ['POST', '/api/outbound/trigger'],
+      ['GET', '/api/audit-events'],
+    ]) {
+      const res = await fetch(`${BASE_URL}${route}`, { method });
+      assert.equal(res.status, 401, `${method} ${route} should require authentication`);
+    }
+
+    for (const wsPath of ['/ws/state', '/live', '/live-translate', '/twilio/media-stream']) {
+      const result = await connectWsExpectStatus(`${WS_BASE}${wsPath}`);
+      assert.equal(result.status, 401, `${wsPath} should reject unauthenticated upgrade`);
+    }
+  });
+
+  it('claims one-time first-run admin setup and locks itself afterward', async () => {
+    const statusRes = await fetch(`${BASE_URL}/api/auth/status`);
+    const status = (await statusRes.json()) as { needsSetup: boolean };
+    assert.equal(status.needsSetup, true);
+
+    const setupRes = await fetch(`${BASE_URL}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Sprint Admin',
+        email: 'admin@solarfix.test',
+        password: 'StrongPassword!123',
+      }),
+    });
+    assert.equal(setupRes.status, 201);
+    const setupData = (await setupRes.json()) as { token: string; user: { role: string } };
+    assert.ok(setupData.token);
+    assert.equal(setupData.user.role, 'platform_admin');
+    adminToken = setupData.token;
+
+    const secondSetup = await fetch(`${BASE_URL}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'attacker@solarfix.test',
+        password: 'AnotherPassword!123',
+      }),
+    });
+    assert.equal(secondSetup.status, 409);
+  });
+
+  it('verifies login passwords and revokes sessions on logout', async () => {
+    const badLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@solarfix.test', password: 'WrongPassword!' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const goodLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@solarfix.test', password: 'StrongPassword!123' }),
+    });
+    assert.equal(goodLogin.status, 200);
+    const { token: tempToken } = (await goodLogin.json()) as { token: string };
+
+    const logoutRes = await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tempToken}` },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogout = await fetch(`${BASE_URL}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${tempToken}` },
+    });
+    assert.equal(afterLogout.status, 401);
+  });
+
+  it('enforces RBAC and strict multi-tenant isolation across REST and /ws/state', async () => {
+    const createEuAdmin = await fetch(`${BASE_URL}/api/admin/users`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: 'EU Admin',
+        email: 'eu-admin@solarfix.test',
+        password: 'EuPassword!123',
+        role: 'epc_admin',
+        tenantId: 'EPC-EU',
+      }),
+    });
+    assert.equal(createEuAdmin.status, 201);
+
+    const createViewer = await fetch(`${BASE_URL}/api/admin/users`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: 'NA Viewer',
+        email: 'viewer@solarfix.test',
+        password: 'ViewerPassword!123',
+        role: 'viewer',
+        tenantId: 'EPC-NA',
+      }),
+    });
+    assert.equal(createViewer.status, 201);
+
+    euAdminToken = (
+      (await (
+        await fetch(`${BASE_URL}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'eu-admin@solarfix.test', password: 'EuPassword!123' }),
+        })
+      ).json()) as { token: string }
+    ).token;
+
+    viewerToken = (
+      (await (
+        await fetch(`${BASE_URL}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'viewer@solarfix.test', password: 'ViewerPassword!123' }),
+        })
+      ).json()) as { token: string }
+    ).token;
+
+    // EU admin only sees EPC-EU sites on /api/state
+    const euState = (await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${euAdminToken}` },
+      })
+    ).json()) as { sites: Array<{ tenantId: string }>; users?: unknown };
+    assert.equal(euState.users, undefined, 'Password hashes/users must never leak in /api/state');
+    assert.ok(euState.sites.length > 0);
+    assert.ok(euState.sites.every((s) => s.tenantId === 'EPC-EU'));
+
+    // Cross-tenant requests rejected with 403
+    const crossOutbound = await fetch(`${BASE_URL}/api/outbound/trigger`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({ siteId: 'SF-1042' }),
+    });
+    assert.equal(crossOutbound.status, 403);
+
+    const crossWarranty = await fetch(`${BASE_URL}/api/warranty-packet/SF-1042`, {
+      headers: { Authorization: `Bearer ${euAdminToken}` },
+    });
+    assert.equal(crossWarranty.status, 403);
+
+    const crossAnalytics = await fetch(`${BASE_URL}/api/analytics?tenantId=EPC-NA`, {
+      headers: { Authorization: `Bearer ${euAdminToken}` },
+    });
+    assert.equal(crossAnalytics.status, 403);
+
+    // Role escalations and forbidden mutations blocked
+    const euReset = await fetch(`${BASE_URL}/api/reset-demo`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${euAdminToken}` },
+    });
+    assert.equal(euReset.status, 403);
+
+    const escalateRole = await fetch(`${BASE_URL}/api/admin/users`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${euAdminToken}`,
+      },
+      body: JSON.stringify({
+        name: 'Rogue Admin',
+        email: 'rogue@solarfix.test',
+        password: 'RoguePassword!123',
+        role: 'platform_admin',
+      }),
+    });
+    assert.equal(escalateRole.status, 403);
+
+    const viewerTicket = await fetch(`${BASE_URL}/api/tickets`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${viewerToken}`,
+      },
+      body: JSON.stringify({ siteId: 'SF-1042' }),
+    });
+    assert.equal(viewerTicket.status, 403);
+
+    // Authenticated /ws/state streams tenant-scoped state only
+    const wsSites = await new Promise<Array<{ tenantId: string }>>((resolve, reject) => {
+      const ws = new WebSocket(`${WS_BASE}/ws/state?sessionToken=${encodeURIComponent(euAdminToken)}`);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { state: { sites: Array<{ tenantId: string }> } };
+        ws.close();
+        resolve(msg.state.sites);
+      });
+      ws.on('error', reject);
+    });
+    assert.ok(wsSites.length > 0);
+    assert.ok(wsSites.every((s) => s.tenantId === 'EPC-EU'));
+  });
+
+  it('validates Twilio webhook signatures, rejects unknown DIDs, and blocks stream token replay', async () => {
+    const voiceUrl = `${BASE_URL}/api/twilio/voice`;
+    const unsignedRes = await fetch(voiceUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ To: '+14155550192', CallSid: 'CA_TEST_1' }),
+    });
+    assert.equal(unsignedRes.status, 403);
+
+    const unknownParams = { To: '+19995550000', CallSid: 'CA_UNKNOWN' };
+    const unknownSig = signTwilioWebhook(voiceUrl, unknownParams, TWILIO_TOKEN);
+    const unknownDidRes = await fetch(voiceUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Twilio-Signature': unknownSig,
+      },
+      body: new URLSearchParams(unknownParams),
+    });
+    assert.equal(unknownDidRes.status, 200);
+    const unknownXml = await unknownDidRes.text();
+    assert.ok(unknownXml.includes('<Hangup/>'));
+
+    // Known tenant DID receives signed one-time stream URL
+    const validParams = { To: '+14155550192', CallSid: 'CA_REPLAY_TEST' };
+    const validSig = signTwilioWebhook(voiceUrl, validParams, TWILIO_TOKEN);
+    const validRes = await fetch(voiceUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Twilio-Signature': validSig,
+      },
+      body: new URLSearchParams(validParams),
+    });
+    assert.equal(validRes.status, 200);
+    const twiml = await validRes.text();
+    const match = /url="([^"]+)"/.exec(twiml);
+    assert.ok(match, 'TwiML must contain <Stream url="...">');
+    const streamUrl = match[1].replace(/&amp;/g, '&').replace(/^wss:/, 'ws:');
+
+    // Tenant mismatch must be rejected without burning the legitimate token
+    const wrongTenantUrl = streamUrl.replace('tenantId=EPC-NA', 'tenantId=EPC-EU');
+    const wrongTenantStatus = await connectWsExpectStatus(wrongTenantUrl);
+    assert.equal(wrongTenantStatus.status, 401);
+
+    // Same token must still succeed once with the matching tenant
+    const firstConn = await connectWsExpectStatus(streamUrl);
+    assert.equal(firstConn.status, 101);
+
+    // Replaying the same token must now be rejected with 401
+    const replayConn = await connectWsExpectStatus(streamUrl);
+    assert.equal(replayConn.status, 401, 'Replayed Twilio stream token must be rejected');
+  });
+});

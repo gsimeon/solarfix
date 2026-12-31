@@ -29,3 +29,12 @@ services:
         sync: false
       - key: TWILIO_VERIFY_SIGNATURE
         sync: false
+      - key: SOLARFIX_API_KEY
+        sync: false
+      - key: SOLARFIX_ADMIN_EMAIL
+        sync: false
+      - key: SOLARFIX_ADMIN_PASSCODE
+        sync: false
+      - key: SOLARFIX_SESSION_SECRET
+        sync: false
+

@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -174,7 +175,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
     setGeneratingReplayId(callId);
     setRecordingActionError(null);
     try {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/generate-replay`, {
+      const res = await apiFetch(`/api/recordings/${encodeURIComponent(callId)}/generate-replay`, {
         method: 'POST',
       });
       const data = (await res.json()) as { error?: string };
@@ -194,7 +195,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
     setTranslatingId(callId);
     setRecordingActionError(null);
     try {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/translate-english`, {
+      const res = await apiFetch(`/api/recordings/${encodeURIComponent(callId)}/translate-english`, {
         method: 'POST',
       });
       const data = (await res.json()) as { error?: string };
@@ -216,7 +217,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
     setAuditingId(callId);
     setRecordingActionError(null);
     try {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/qa-audit`, {
+      const res = await apiFetch(`/api/recordings/${encodeURIComponent(callId)}/qa-audit`, {
         method: 'POST',
       });
       const data = (await res.json()) as { error?: string };
@@ -236,7 +237,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
     setSendingSmsId(callId);
     setRecordingActionError(null);
     try {
-      const res = await fetch(`/api/recordings/${encodeURIComponent(callId)}/sms-recap`, {
+      const res = await apiFetch(`/api/recordings/${encodeURIComponent(callId)}/sms-recap`, {
         method: 'POST',
       });
       const data = (await res.json()) as { error?: string };
@@ -295,7 +296,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
           text: t.text,
         }));
 
-      const res = await fetch('/api/ai/triage-text', {
+      const res = await apiFetch('/api/ai/triage-text', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -399,7 +400,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
     ]);
 
     try {
-      const res = await fetch('/api/ai/vision-inspect', {
+      const res = await apiFetch('/api/ai/vision-inspect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -470,7 +471,7 @@ export const LiveCallDesk: React.FC<LiveCallDeskProps> = ({
   const handleTriggerProactiveOutbound = async () => {
     setIsTriggeringOutbound(true);
     try {
-      const res = await fetch('/api/outbound/trigger', {
+      const res = await apiFetch('/api/outbound/trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ siteId: activeSite.siteId, tenantId: activeTenant.tenantId }),

@@ -13,7 +13,8 @@
     "clean": "rm -rf dist server.js server.mjs",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "python3 -m unittest discover -s backend/tests -p \"test_backend_unit.py\" -v"
+    "test": "python3 -m unittest discover -s backend/tests -p \"test_backend_unit.py\" -v",
+    "test:security": "tsx --test tests/security.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

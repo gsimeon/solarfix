@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
@@ -41,7 +42,7 @@ export const WarrantyClaimReportModal: React.FC<WarrantyClaimReportModalProps> =
     let active = true;
     setLoading(true);
     setError(null);
-    fetch(`/api/warranty-packet/${encodeURIComponent(siteId)}`)
+    apiFetch(`/api/warranty-packet/${encodeURIComponent(siteId)}`)
       .then(async (res) => {
         if (!res.ok) throw new Error('Unable to load warranty claim packet.');
         return (await res.json()) as WarrantyPacketData;

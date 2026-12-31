@@ -46,6 +46,7 @@ import {
   VanInventoryItem,
   WhatsAppMessage,
 } from './src/shared/solarData.ts';
+import type { AuditEvent, AuthenticatedUser, UserRole } from './src/shared/authTypes.ts';
 
 dotenv.config();
 
@@ -64,7 +65,7 @@ function readCliArg(flag: string): string | undefined {
 
 const PORT = Number(readCliArg('--port') || process.env.PORT || 3000);
 const HOST = readCliArg('--host') || process.env.HOST || '0.0.0.0';
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = path.resolve(process.env.SOLARFIX_DATA_DIR || path.join(__dirname, 'data'));
 const STATE_FILE = path.join(DATA_DIR, 'solarfix_state.json');
 const RECORDINGS_DIR = path.join(DATA_DIR, 'recordings');
 
@@ -86,6 +87,10 @@ const audioAi = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
+interface StoredUserRecord extends AuthenticatedUser {
+  passwordHash: string;
+}
+
 interface PersistedState {
   sites: SolarSite[];
   tickets: DispatchTicket[];
@@ -98,6 +103,8 @@ interface PersistedState {
   stormSurge: StormOutageState;
   switchboardQueue: SwitchboardCaller[];
   vanInventory: VanInventoryItem[];
+  users: StoredUserRecord[];
+  auditEvents: AuditEvent[];
 }
 
 const DEFAULT_STORM_SURGE: StormOutageState = {
@@ -121,6 +128,8 @@ function defaultState(): PersistedState {
     stormSurge: { ...DEFAULT_STORM_SURGE },
     switchboardQueue: [],
     vanInventory: structuredClone(INITIAL_VAN_INVENTORY),
+    users: [],
+    auditEvents: [],
   };
 }
 
@@ -157,6 +166,8 @@ function loadStateFromDisk(): PersistedState {
         stormSurge: parsed.stormSurge ?? base.stormSurge,
         switchboardQueue: parsed.switchboardQueue ?? base.switchboardQueue,
         vanInventory: parsed.vanInventory ?? base.vanInventory,
+        users: Array.isArray(parsed.users) ? parsed.users : [],
+        auditEvents: Array.isArray(parsed.auditEvents) ? parsed.auditEvents : [],
       };
     }
   } catch {
@@ -180,7 +191,31 @@ function persistState() {
   }
 }
 
-const stateSubscribers = new Set<WebSocket>();
+interface StateSubscriberMeta {
+  tenantScope: string;
+  userId: string;
+}
+
+const stateSubscribers = new Map<WebSocket, StateSubscriberMeta>();
+
+function recordAuditEvent(params: {
+  actorId: string;
+  actorEmail: string;
+  actorRole: AuditEvent['actorRole'];
+  tenantId: string;
+  action: string;
+  target: string;
+  status: AuditEvent['status'];
+  detail: string;
+}): void {
+  const evt: AuditEvent = {
+    id: `AUD-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+    timestamp: new Date().toISOString(),
+    ...params,
+  };
+  state.auditEvents = [evt, ...state.auditEvents].slice(0, 250);
+  persistState();
+}
 
 function computeAnalytics(tenantId?: string): AnalyticsSnapshot {
   const scopedCalls =
@@ -588,19 +623,45 @@ function buildSwitchboardWave(sites: SolarSite[]): SwitchboardCaller[] {
   });
 }
 
-function getOperationalState() {
+function getOperationalState(tenantScope = 'EPC-ALL') {
+  const isAll = !tenantScope || tenantScope === 'EPC-ALL';
+  const scopedSites = isAll ? state.sites : state.sites.filter((s) => s.tenantId === tenantScope);
+  const allowedSiteIds = new Set(scopedSites.map((s) => s.siteId));
+  const scopedTickets = isAll
+    ? state.tickets
+    : state.tickets.filter((t) => t.tenantId === tenantScope);
+  const scopedCalls = isAll
+    ? state.callSessions
+    : state.callSessions.filter((c) => c.tenantId === tenantScope);
+  const scopedHandoffs = isAll
+    ? state.handoffs
+    : state.handoffs.filter((h) => allowedSiteIds.has(h.siteId));
+  const scopedWhatsapp = isAll
+    ? state.whatsappMessages
+    : state.whatsappMessages.filter((m) => allowedSiteIds.has(m.siteId));
+  const scopedSwitchboard = isAll
+    ? state.switchboardQueue
+    : state.switchboardQueue.filter((c) => c.tenantId === tenantScope);
+  const scopedTenants = isAll
+    ? EPC_TENANTS
+    : EPC_TENANTS.filter((t) => t.tenantId === tenantScope);
+
   return {
-    ...state,
+    sites: scopedSites,
+    tickets: scopedTickets,
     toolLogs: state.toolLogs.slice(0, 30),
-    callSessions: state.callSessions.slice(0, 20),
-    handoffs: state.handoffs.slice(0, 15),
-    whatsappMessages: state.whatsappMessages.slice(0, 40),
-    switchboardQueue: state.switchboardQueue.slice(0, 20),
+    callSessions: scopedCalls.slice(0, 20),
+    handoffs: scopedHandoffs.slice(0, 15),
+    oemConnectors: state.oemConnectors,
+    whatsappMessages: scopedWhatsapp.slice(0, 40),
+    compliance: state.compliance,
+    stormSurge: state.stormSurge,
+    switchboardQueue: scopedSwitchboard.slice(0, 20),
     vanInventory: state.vanInventory,
-    tenants: EPC_TENANTS,
-    analytics: computeAnalytics('EPC-ALL'),
-    stormPriorityQueue: computeStormPriorityQueue(state.sites),
-    predictiveRisks: computePredictiveRiskScores(state.sites, state.tickets),
+    tenants: scopedTenants,
+    analytics: computeAnalytics(isAll ? 'EPC-ALL' : tenantScope),
+    stormPriorityQueue: computeStormPriorityQueue(scopedSites),
+    predictiveRisks: computePredictiveRiskScores(scopedSites, scopedTickets),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     twilioConfigured: Boolean(
       process.env.TWILIO_ACCOUNT_SID &&
@@ -613,14 +674,18 @@ function getOperationalState() {
 
 function broadcastState() {
   persistState();
-  const payload = JSON.stringify({
-    type: 'state_update',
-    state: getOperationalState(),
-  });
-  for (const client of stateSubscribers) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
+  const payloadCache = new Map<string, string>();
+  for (const [client, meta] of stateSubscribers.entries()) {
+    if (client.readyState !== WebSocket.OPEN) continue;
+    let payload = payloadCache.get(meta.tenantScope);
+    if (!payload) {
+      payload = JSON.stringify({
+        type: 'state_update',
+        state: getOperationalState(meta.tenantScope),
+      });
+      payloadCache.set(meta.tenantScope, payload);
     }
+    client.send(payload);
   }
 }
 
@@ -1522,18 +1587,159 @@ function verifyTwilioRequestSignature(req: express.Request): boolean {
 }
 
 const VALID_TENANT_IDS = new Set(EPC_TENANTS.map((t) => t.tenantId));
+const VALID_USER_ROLES = new Set<UserRole>([
+  'platform_admin',
+  'epc_admin',
+  'dispatcher',
+  'field_tech',
+  'viewer',
+]);
 const EPHEMERAL_STREAM_SECRET = crypto.randomBytes(32).toString('hex');
 const MAX_CONCURRENT_TWILIO_STREAMS = 12;
 const MAX_CONCURRENT_LIVE_STREAMS = 24;
 const MAX_CONCURRENT_TRANSLATE_STREAMS = 16;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const consumedTwilioStreamJtis = new Map<string, number>();
+
+interface AuthContext {
+  user: AuthenticatedUser;
+  tenantScope: string;
+  token: string;
+  expiresAt: number;
+}
+
+const activeSessions = new Map<string, AuthContext>();
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  const derivedBuf = crypto.scryptSync(password, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (derivedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(derivedBuf, expectedBuf);
+}
+
+function toPublicUser(user: StoredUserRecord): AuthenticatedUser {
+  const { passwordHash: _ignored, ...pub } = user;
+  return pub;
+}
+
+function createSession(user: AuthenticatedUser): { token: string; expiresAt: number } {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const tenantScope = user.role === 'platform_admin' ? 'EPC-ALL' : user.tenantId;
+  activeSessions.set(token, { user, tenantScope, token, expiresAt });
+  return { token, expiresAt };
+}
+
+function getEnvAdminCredentials(): { email: string; passcode: string } | null {
+  const passcode = (process.env.SOLARFIX_ADMIN_PASSCODE || '').trim();
+  if (!passcode) return null;
+  const email = (process.env.SOLARFIX_ADMIN_EMAIL || 'admin@solarfix.local').trim().toLowerCase();
+  return { email, passcode };
+}
+
+function needsFirstRunSetup(): boolean {
+  if (getEnvAdminCredentials()) return false;
+  return !state.users.some((u) => u.role === 'platform_admin');
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function resolveAuthFromToken(candidate: string | null | undefined): AuthContext | null {
+  const token = String(candidate || '').trim();
+  if (!token) return null;
+
+  const configuredApiKey = (process.env.SOLARFIX_API_KEY || '').trim();
+  if (configuredApiKey && safeEqualStrings(token, configuredApiKey)) {
+    return {
+      token,
+      expiresAt: Date.now() + SESSION_TTL_MS,
+      tenantScope: 'EPC-ALL',
+      user: {
+        id: 'service-api-key',
+        email: 'api-key@solarfix.local',
+        name: 'API Service Key',
+        role: 'platform_admin',
+        tenantId: 'EPC-ALL',
+        createdAt: new Date(0).toISOString(),
+      },
+    };
+  }
+
+  const session = activeSessions.get(token);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    activeSessions.delete(token);
+    return null;
+  }
+  return session;
+}
+
+function extractRequestToken(req: express.Request): string {
+  const authHeader = String(req.headers.authorization || '');
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
+  if (bearer) return bearer;
+  if (apiKeyHeader) return apiKeyHeader;
+  // Allow query token strictly on WAV audio element playback requests
+  if (req.method === 'GET' && /^\/api\/recordings\/[^/]+\.wav$/.test(req.path)) {
+    return typeof req.query.sessionToken === 'string' ? req.query.sessionToken : '';
+  }
+  return '';
+}
+
+function extractUpgradeToken(request: http.IncomingMessage): string {
+  const authHeader = String(request.headers.authorization || '');
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  if (bearer) return bearer;
+  try {
+    const reqUrl = new URL(request.url || '/', 'http://localhost');
+    return reqUrl.searchParams.get('sessionToken') || '';
+  } catch {
+    return '';
+  }
+}
+
+function canAccessTenant(auth: AuthContext, tenantId: string): boolean {
+  return auth.tenantScope === 'EPC-ALL' || auth.tenantScope === tenantId;
+}
 
 function getStreamTokenSecret(): string {
-  return (process.env.TWILIO_AUTH_TOKEN || '').trim() || EPHEMERAL_STREAM_SECRET;
+  return (
+    (process.env.SOLARFIX_SESSION_SECRET || '').trim() ||
+    (process.env.TWILIO_AUTH_TOKEN || '').trim() ||
+    EPHEMERAL_STREAM_SECRET
+  );
+}
+
+function pruneExpiredStreamJtis(now: number): void {
+  if (consumedTwilioStreamJtis.size < 200) return;
+  for (const [jti, exp] of consumedTwilioStreamJtis.entries()) {
+    if (exp <= now) consumedTwilioStreamJtis.delete(jti);
+  }
 }
 
 function createTwilioStreamToken(tenantId: string, callSid = ''): string {
+  const jti = crypto.randomUUID();
+  const streamId = `STR-${crypto.randomBytes(6).toString('hex')}`;
   const payload = Buffer.from(
     JSON.stringify({
+      jti,
+      streamId,
       tenantId,
       callSid: callSid.slice(0, 64),
       exp: Date.now() + 10 * 60 * 1000,
@@ -1548,8 +1754,9 @@ function createTwilioStreamToken(tenantId: string, callSid = ''): string {
 }
 
 function verifyTwilioStreamToken(
-  token: string | null
-): { tenantId: string; callSid: string } | null {
+  token: string | null,
+  options: { consume?: boolean } = {}
+): { tenantId: string; callSid: string; jti: string; streamId: string } | null {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -1558,23 +1765,41 @@ function verifyTwilioStreamToken(
     .createHmac('sha256', getStreamTokenSecret())
     .update(payloadB64, 'utf8')
     .digest('base64url');
-  const sigBuf = Buffer.from(sigB64, 'utf8');
-  const expBuf = Buffer.from(expectedSig, 'utf8');
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+  if (!safeEqualStrings(sigB64, expectedSig)) {
     return null;
   }
   try {
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      jti?: string;
+      streamId?: string;
       tenantId?: string;
       callSid?: string;
       exp?: number;
     };
-    if (!parsed.exp || parsed.exp <= Date.now()) return null;
+    const now = Date.now();
+    if (!parsed.exp || parsed.exp <= now) return null;
     if (!parsed.tenantId || !VALID_TENANT_IDS.has(parsed.tenantId)) return null;
-    return { tenantId: parsed.tenantId, callSid: String(parsed.callSid || '') };
+    if (!parsed.jti || typeof parsed.jti !== 'string') return null;
+    pruneExpiredStreamJtis(now);
+    if (consumedTwilioStreamJtis.has(parsed.jti)) {
+      return null;
+    }
+    if (options.consume) {
+      consumedTwilioStreamJtis.set(parsed.jti, parsed.exp);
+    }
+    return {
+      tenantId: parsed.tenantId,
+      callSid: String(parsed.callSid || ''),
+      jti: parsed.jti,
+      streamId: String(parsed.streamId || ''),
+    };
   } catch {
     return null;
   }
+}
+
+function consumeTwilioStreamJti(jti: string): void {
+  consumedTwilioStreamJtis.set(jti, Date.now() + 10 * 60 * 1000);
 }
 
 function normalizePhoneDigits(raw: string | undefined): string {
@@ -1778,36 +2003,373 @@ async function startServer() {
 
   const configuredApiKey = (process.env.SOLARFIX_API_KEY || '').trim();
   if (process.env.NODE_ENV === 'production') {
-    if (!configuredApiKey) {
-      console.warn('[SolarFix] SOLARFIX_API_KEY is unset; /api/* endpoints are unauthenticated.');
-    }
     if (!(process.env.TWILIO_AUTH_TOKEN || '').trim()) {
       console.warn('[SolarFix] TWILIO_AUTH_TOKEN is unset; Twilio webhook HMAC checks are skipped.');
     }
   }
   const publicApiPaths = new Set([
     '/api/health',
+    '/api/auth/status',
+    '/api/auth/setup',
+    '/api/auth/login',
     '/api/twilio/voice',
     '/api/twilio/whatsapp',
     '/api/twilio/status',
     '/api/twilio/sms-status',
   ]);
-  app.use((req, res, next) => {
-    if (!configuredApiKey || !req.path.startsWith('/api/') || publicApiPaths.has(req.path)) {
+
+  const requireAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.path.startsWith('/api/') || publicApiPaths.has(req.path)) {
       next();
       return;
     }
-    const authHeader = String(req.headers.authorization || '');
-    const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
-    const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
-    const candidate = bearer || apiKeyHeader;
-    const candBuf = Buffer.from(candidate, 'utf8');
-    const keyBuf = Buffer.from(configuredApiKey, 'utf8');
-    if (candBuf.length !== keyBuf.length || !crypto.timingSafeEqual(candBuf, keyBuf)) {
-      res.status(401).json({ error: 'Unauthorized: valid API key required.' });
+    const auth = resolveAuthFromToken(extractRequestToken(req));
+    if (!auth) {
+      res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    res.locals.auth = auth;
     next();
+  };
+
+  const getAuth = (res: express.Response): AuthContext => res.locals.auth as AuthContext;
+
+  const requireRoles =
+    (...allowed: UserRole[]) =>
+    (_req: express.Request, res: express.Response, next: express.NextFunction) => {
+      const auth = res.locals.auth as AuthContext | undefined;
+      if (!auth || !allowed.includes(auth.user.role)) {
+        if (auth) {
+          recordAuditEvent({
+            actorId: auth.user.id,
+            actorEmail: auth.user.email,
+            actorRole: auth.user.role,
+            tenantId: auth.tenantScope,
+            action: 'rbac_denied',
+            target: _req.path,
+            status: 'denied',
+            detail: `Role ${auth.user.role} attempted ${_req.method} ${_req.path}`,
+          });
+        }
+        res.status(403).json({ error: 'Insufficient role permissions for this operation.' });
+        return;
+      }
+      next();
+    };
+
+  app.use(requireAuth);
+
+  // Centralized RBAC & tenant-ownership checks for operational sub-routes
+  app.use((req, res, next) => {
+    if (!req.path.startsWith('/api/') || publicApiPaths.has(req.path)) {
+      next();
+      return;
+    }
+    const auth = res.locals.auth as AuthContext | undefined;
+    if (!auth) {
+      next();
+      return;
+    }
+
+    const denyRole = (msg = 'Insufficient role permissions for this operation.') => {
+      recordAuditEvent({
+        actorId: auth.user.id,
+        actorEmail: auth.user.email,
+        actorRole: auth.user.role,
+        tenantId: auth.tenantScope,
+        action: 'rbac_denied',
+        target: req.path,
+        status: 'denied',
+        detail: `Role ${auth.user.role} blocked from ${req.method} ${req.path}`,
+      });
+      res.status(403).json({ error: msg });
+    };
+
+    if (
+      req.method !== 'GET' &&
+      (req.path.startsWith('/api/storm-surge/') ||
+        req.path.startsWith('/api/switchboard/') ||
+        req.path === '/api/sites/import-csv' ||
+        req.path === '/api/whatsapp/simulate' ||
+        req.path.startsWith('/api/handoff/'))
+    ) {
+      if (!['platform_admin', 'epc_admin', 'dispatcher'].includes(auth.user.role)) {
+        denyRole();
+        return;
+      }
+    }
+
+    if (req.method !== 'GET' && req.path.startsWith('/api/inventory')) {
+      if (!['platform_admin', 'epc_admin', 'dispatcher', 'field_tech'].includes(auth.user.role)) {
+        denyRole();
+        return;
+      }
+    }
+
+    const recMatch = /^\/api\/recordings\/([^/.]+)\/(generate-replay|translate-english|qa-audit|sms-recap)$/.exec(
+      req.path
+    );
+    if (recMatch) {
+      if (!['platform_admin', 'epc_admin', 'dispatcher', 'field_tech'].includes(auth.user.role)) {
+        denyRole();
+        return;
+      }
+      const callRec = state.callSessions.find((c) => c.id === recMatch[1]);
+      if (callRec && !canAccessTenant(auth, callRec.tenantId)) {
+        res.status(403).json({ error: 'Cross-tenant recording access denied.' });
+        return;
+      }
+    }
+
+    const handoffMatch = /^\/api\/handoff\/([^/]+)$/.exec(req.path);
+    if (handoffMatch && req.method === 'PATCH') {
+      const brief = state.handoffs.find((h) => h.id === handoffMatch[1]);
+      if (brief) {
+        const site = state.sites.find((s) => s.siteId === brief.siteId);
+        if (site && !canAccessTenant(auth, site.tenantId)) {
+          res.status(403).json({ error: 'Cross-tenant handoff modification denied.' });
+          return;
+        }
+      }
+    }
+
+    const switchMatch = /^\/api\/switchboard\/([^/]+)\/action$/.exec(req.path);
+    if (switchMatch) {
+      const caller = state.switchboardQueue.find((c) => c.id === switchMatch[1]);
+      if (caller && !canAccessTenant(auth, caller.tenantId)) {
+        res.status(403).json({ error: 'Cross-tenant switchboard action denied.' });
+        return;
+      }
+    }
+
+    next();
+  });
+
+  // Authentication & Session Routes
+  app.get('/api/auth/status', (_req, res) => {
+    res.json({
+      needsSetup: needsFirstRunSetup(),
+      envAdminConfigured: Boolean(getEnvAdminCredentials()),
+      apiKeyProtectionEnabled: Boolean(configuredApiKey),
+      twilioSignatureEnforced: isTwilioVerificationEnforced(),
+    });
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    if (!needsFirstRunSetup()) {
+      res.status(409).json({ error: 'Platform administrator is already configured.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { name?: string; email?: string; password?: string };
+    const email = String(body.email || '').trim().toLowerCase();
+    const name = String(body.name || 'Platform Admin').trim().slice(0, 80);
+    const password = String(body.password || '');
+    if (!email || !email.includes('@') || email.length > 160) {
+      res.status(400).json({ error: 'A valid email address is required.' });
+      return;
+    }
+    if (password.length < 8 || password.length > 200) {
+      res.status(400).json({ error: 'Password must be between 8 and 200 characters.' });
+      return;
+    }
+    const adminUser: StoredUserRecord = {
+      id: `USR-${crypto.randomBytes(6).toString('hex')}`,
+      email,
+      name: name || 'Platform Admin',
+      role: 'platform_admin',
+      tenantId: 'EPC-ALL',
+      createdAt: new Date().toISOString(),
+      passwordHash: hashPassword(password),
+    };
+    state.users = [adminUser, ...state.users];
+    persistState();
+    const pubUser = toPublicUser(adminUser);
+    const { token, expiresAt } = createSession(pubUser);
+    recordAuditEvent({
+      actorId: pubUser.id,
+      actorEmail: pubUser.email,
+      actorRole: pubUser.role,
+      tenantId: 'EPC-ALL',
+      action: 'admin_setup_claimed',
+      target: pubUser.email,
+      status: 'allowed',
+      detail: 'One-time first-run platform admin account created.',
+    });
+    res.status(201).json({ ok: true, token, expiresAt, user: pubUser });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const body = (req.body ?? {}) as { email?: string; password?: string };
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    const envAdmin = getEnvAdminCredentials();
+    if (envAdmin && email === envAdmin.email && safeEqualStrings(password, envAdmin.passcode)) {
+      const pubUser: AuthenticatedUser = {
+        id: 'env-platform-admin',
+        email: envAdmin.email,
+        name: 'Platform Admin',
+        role: 'platform_admin',
+        tenantId: 'EPC-ALL',
+        createdAt: new Date(0).toISOString(),
+      };
+      const { token, expiresAt } = createSession(pubUser);
+      recordAuditEvent({
+        actorId: pubUser.id,
+        actorEmail: pubUser.email,
+        actorRole: pubUser.role,
+        tenantId: 'EPC-ALL',
+        action: 'login',
+        target: pubUser.email,
+        status: 'allowed',
+        detail: 'Authenticated via configured admin credentials.',
+      });
+      res.json({ ok: true, token, expiresAt, user: pubUser });
+      return;
+    }
+
+    const matched = state.users.find((u) => u.email.toLowerCase() === email);
+    if (!matched || !verifyPassword(password, matched.passwordHash)) {
+      recordAuditEvent({
+        actorId: 'unknown',
+        actorEmail: email.slice(0, 120),
+        actorRole: 'system',
+        tenantId: 'EPC-ALL',
+        action: 'login',
+        target: email.slice(0, 120),
+        status: 'denied',
+        detail: 'Invalid email or password.',
+      });
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const pubUser = toPublicUser(matched);
+    const { token, expiresAt } = createSession(pubUser);
+    recordAuditEvent({
+      actorId: pubUser.id,
+      actorEmail: pubUser.email,
+      actorRole: pubUser.role,
+      tenantId: pubUser.tenantId,
+      action: 'login',
+      target: pubUser.email,
+      status: 'allowed',
+      detail: 'Authenticated via server-verified password.',
+    });
+    res.json({ ok: true, token, expiresAt, user: pubUser });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const auth = getAuth(res);
+    activeSessions.delete(auth.token);
+    recordAuditEvent({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      actorRole: auth.user.role,
+      tenantId: auth.tenantScope,
+      action: 'logout',
+      target: auth.user.email,
+      status: 'allowed',
+      detail: 'Session revoked.',
+    });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', (_req, res) => {
+    const auth = getAuth(res);
+    res.json({ user: auth.user, tenantScope: auth.tenantScope, expiresAt: auth.expiresAt });
+  });
+
+  // User Management & Audit Trail (platform_admin & tenant-scoped epc_admin)
+  app.get('/api/admin/users', requireRoles('platform_admin', 'epc_admin'), (_req, res) => {
+    const auth = getAuth(res);
+    const visible =
+      auth.user.role === 'platform_admin'
+        ? state.users
+        : state.users.filter((u) => u.tenantId === auth.tenantScope);
+    res.json({ users: visible.map(toPublicUser) });
+  });
+
+  app.post('/api/admin/users', requireRoles('platform_admin', 'epc_admin'), (req, res) => {
+    const auth = getAuth(res);
+    const body = (req.body ?? {}) as {
+      email?: string;
+      name?: string;
+      password?: string;
+      role?: string;
+      tenantId?: string;
+    };
+    const email = String(body.email || '').trim().toLowerCase();
+    const name = String(body.name || '').trim().slice(0, 80);
+    const password = String(body.password || '');
+    const role = String(body.role || 'dispatcher') as UserRole;
+    const requestedTenant = String(body.tenantId || auth.tenantScope || 'EPC-NA');
+
+    if (!email || !email.includes('@') || !name) {
+      res.status(400).json({ error: 'Name and valid email are required.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
+    if (!VALID_USER_ROLES.has(role)) {
+      res.status(400).json({ error: 'Invalid role.' });
+      return;
+    }
+    if (auth.user.role !== 'platform_admin' && role === 'platform_admin') {
+      res.status(403).json({ error: 'Only platform administrators can assign platform_admin.' });
+      return;
+    }
+    const assignedTenant =
+      auth.user.role === 'platform_admin'
+        ? role === 'platform_admin'
+          ? 'EPC-ALL'
+          : VALID_TENANT_IDS.has(requestedTenant) && requestedTenant !== 'EPC-ALL'
+            ? requestedTenant
+            : 'EPC-NA'
+        : auth.tenantScope;
+
+    if (state.users.some((u) => u.email.toLowerCase() === email)) {
+      res.status(409).json({ error: 'A user with that email already exists.' });
+      return;
+    }
+
+    const created: StoredUserRecord = {
+      id: `USR-${crypto.randomBytes(6).toString('hex')}`,
+      email,
+      name,
+      role,
+      tenantId: assignedTenant,
+      createdAt: new Date().toISOString(),
+      passwordHash: hashPassword(password),
+    };
+    state.users = [created, ...state.users];
+    persistState();
+    recordAuditEvent({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      actorRole: auth.user.role,
+      tenantId: assignedTenant,
+      action: 'create_user',
+      target: created.email,
+      status: 'allowed',
+      detail: `Created user with role ${created.role} in tenant ${assignedTenant}.`,
+    });
+    res.status(201).json({ user: toPublicUser(created) });
+  });
+
+  app.get('/api/audit-events', requireRoles('platform_admin', 'epc_admin'), (_req, res) => {
+    const auth = getAuth(res);
+    const events =
+      auth.tenantScope === 'EPC-ALL'
+        ? state.auditEvents
+        : state.auditEvents.filter((e) => e.tenantId === auth.tenantScope);
+    res.json({ events: events.slice(0, 150) });
   });
 
   app.get('/api/health', (_req, res) => {
@@ -1815,21 +2377,29 @@ async function startServer() {
       status: 'ok',
       service: 'SolarFix Voice Global',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      authEnabled: true,
+      needsSetup: needsFirstRunSetup(),
       apiKeyProtectionEnabled: Boolean(configuredApiKey),
       twilioSignatureEnforced: isTwilioVerificationEnforced(),
     });
   });
 
   app.get('/api/state', (_req, res) => {
-    res.json(getOperationalState());
+    const auth = getAuth(res);
+    res.json(getOperationalState(auth.tenantScope));
   });
 
   app.get('/api/analytics', (req, res) => {
-    const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : 'EPC-ALL';
-    res.json(computeAnalytics(tenantId));
+    const auth = getAuth(res);
+    const requestedTenant = typeof req.query.tenantId === 'string' ? req.query.tenantId : auth.tenantScope;
+    if (auth.tenantScope !== 'EPC-ALL' && requestedTenant !== auth.tenantScope) {
+      res.status(403).json({ error: 'Cross-tenant analytics access denied.' });
+      return;
+    }
+    res.json(computeAnalytics(auth.tenantScope === 'EPC-ALL' ? requestedTenant : auth.tenantScope));
   });
 
-  app.get('/api/export/sqlite-schema', (_req, res) => {
+  app.get('/api/export/sqlite-schema', requireRoles('platform_admin', 'epc_admin'), (_req, res) => {
     const sql = buildSqliteExportSql();
     res.setHeader('Content-Type', 'application/sql; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="solarfix_sqlite_schema.sql"');
@@ -1837,10 +2407,16 @@ async function startServer() {
   });
 
   // Upload real dual-channel call recording WAV + waveform peaks from browser Live Call Desk
-  app.post('/api/recordings/:callId', (req, res) => {
+  app.post('/api/recordings/:callId', requireRoles('platform_admin', 'epc_admin', 'dispatcher', 'field_tech'), (req, res) => {
+    const auth = getAuth(res);
     const { callId } = req.params;
     if (!isValidCallId(callId)) {
       res.status(400).json({ error: 'Invalid call ID.' });
+      return;
+    }
+    const existingCall = state.callSessions.find((c) => c.id === callId);
+    if (existingCall && !canAccessTenant(auth, existingCall.tenantId)) {
+      res.status(403).json({ error: 'Cross-tenant recording access denied.' });
       return;
     }
 
@@ -1918,14 +2494,21 @@ async function startServer() {
     }
 
     broadcastState();
-    res.json({ ok: true, session, state: getOperationalState() });
+    res.json({ ok: true, session, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   // Stream stored WAV call recording with HTTP Range request support for timeline scrubbing
   app.get('/api/recordings/:callId.wav', (req, res) => {
+    const auth = getAuth(res);
     const { callId } = req.params;
     if (!isValidCallId(callId)) {
       res.status(400).json({ error: 'Invalid call ID.' });
+      return;
+    }
+    const baseCallId = callId.replace(/-en$/, '');
+    const callRec = state.callSessions.find((c) => c.id === baseCallId);
+    if (callRec && !canAccessTenant(auth, callRec.tenantId)) {
+      res.status(403).json({ error: 'Cross-tenant recording access denied.' });
       return;
     }
 
@@ -1995,7 +2578,7 @@ async function startServer() {
 
     const filePath = getRecordingFilePath(callId);
     if (session.recordingAvailable && fs.existsSync(filePath)) {
-      res.json({ ok: true, cached: true, session, state: getOperationalState() });
+      res.json({ ok: true, cached: true, session, state: getOperationalState(getAuth(res).tenantScope) });
       return;
     }
 
@@ -2101,7 +2684,7 @@ async function startServer() {
       }
 
       broadcastState();
-      res.json({ ok: true, cached: false, session, state: getOperationalState() });
+      res.json({ ok: true, cached: false, session, state: getOperationalState(getAuth(res).tenantScope) });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Failed to generate replay audio.') });
     }
@@ -2124,7 +2707,7 @@ async function startServer() {
     const englishId = `${callId}-en`;
     const englishFilePath = getRecordingFilePath(englishId);
     if (session.englishRecordingAvailable && fs.existsSync(englishFilePath)) {
-      res.json({ ok: true, cached: true, session, state: getOperationalState() });
+      res.json({ ok: true, cached: true, session, state: getOperationalState(getAuth(res).tenantScope) });
       return;
     }
 
@@ -2260,7 +2843,7 @@ async function startServer() {
       session.englishTranscript = timedTranscript;
 
       broadcastState();
-      res.json({ ok: true, cached: false, session, state: getOperationalState() });
+      res.json({ ok: true, cached: false, session, state: getOperationalState(getAuth(res).tenantScope) });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Failed to generate English audio replay.') });
     }
@@ -2405,7 +2988,7 @@ Provide:
 
       session.qaAudit = qaAudit;
       broadcastState();
-      res.json({ ok: true, qaAudit, session, state: getOperationalState() });
+      res.json({ ok: true, qaAudit, session, state: getOperationalState(getAuth(res).tenantScope) });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Failed to run safety QA audit.') });
     }
@@ -2512,7 +3095,7 @@ Provide:
       ].slice(0, 50);
 
       broadcastState();
-      res.json({ ok: true, smsRecap, session, state: getOperationalState() });
+      res.json({ ok: true, smsRecap, session, state: getOperationalState(getAuth(res).tenantScope) });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Failed to send homeowner SMS recap.') });
     }
@@ -2608,7 +3191,7 @@ Provide:
       ok: true,
       stormSurge: state.stormSurge,
       priorityQueue: computeStormPriorityQueue(state.sites),
-      state: getOperationalState(),
+      state: getOperationalState(getAuth(res).tenantScope),
     });
   });
 
@@ -2668,7 +3251,7 @@ Provide:
       dispatched: createdCalls.length,
       createdCalls,
       priorityQueue: computeStormPriorityQueue(state.sites),
-      state: getOperationalState(),
+      state: getOperationalState(getAuth(res).tenantScope),
     });
   });
 
@@ -2680,21 +3263,42 @@ Provide:
       ok: true,
       stormSurge: state.stormSurge,
       priorityQueue: computeStormPriorityQueue(state.sites),
-      state: getOperationalState(),
+      state: getOperationalState(getAuth(res).tenantScope),
     });
   });
 
-  app.post('/api/reset-demo', (_req, res) => {
+  app.post('/api/reset-demo', requireRoles('platform_admin'), (_req, res) => {
+    const auth = getAuth(res);
+    const preservedUsers = state.users;
+    const preservedAudit = state.auditEvents;
     state = defaultState();
+    state.users = preservedUsers;
+    state.auditEvents = preservedAudit;
+    recordAuditEvent({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      actorRole: auth.user.role,
+      tenantId: 'EPC-ALL',
+      action: 'reset_demo',
+      target: 'operational_state',
+      status: 'allowed',
+      detail: 'Operational demo state reset while preserving user accounts and audit log.',
+    });
     broadcastState();
-    res.json({ ok: true, state: getOperationalState() });
+    res.json({ ok: true, state: getOperationalState(auth.tenantScope) });
   });
 
-  app.post('/api/tickets', (req, res) => {
+  app.post('/api/tickets', requireRoles('platform_admin', 'epc_admin', 'dispatcher', 'field_tech'), (req, res) => {
+    const auth = getAuth(res);
     const body = (req.body ?? {}) as Record<string, unknown>;
     const validTenantIds = new Set(EPC_TENANTS.map((t) => t.tenantId));
-    const tenantIdRaw = String(body.tenantId || 'EPC-NA');
-    const tenantId = validTenantIds.has(tenantIdRaw) && tenantIdRaw !== 'EPC-ALL' ? tenantIdRaw : 'EPC-NA';
+    const tenantIdRaw = String(body.tenantId || (auth.tenantScope !== 'EPC-ALL' ? auth.tenantScope : 'EPC-NA'));
+    const tenantId =
+      auth.tenantScope !== 'EPC-ALL'
+        ? auth.tenantScope
+        : validTenantIds.has(tenantIdRaw) && tenantIdRaw !== 'EPC-ALL'
+          ? tenantIdRaw
+          : 'EPC-NA';
     const rawPriority = String(body.priority || 'standard');
     const priority: DispatchTicket['priority'] =
       rawPriority === 'urgent' || rawPriority === 'resolved_remotely' ? rawPriority : 'standard';
@@ -2719,12 +3323,17 @@ Provide:
     res.json({ ticket: newTicket });
   });
 
-  app.patch('/api/tickets/:id', (req, res) => {
+  app.patch('/api/tickets/:id', requireRoles('platform_admin', 'epc_admin', 'dispatcher', 'field_tech'), (req, res) => {
+    const auth = getAuth(res);
     const { id } = req.params;
     const { status } = req.body;
     const target = state.tickets.find((t) => t.id === id);
     if (!target) {
       res.status(404).json({ error: 'Ticket not found' });
+      return;
+    }
+    if (!canAccessTenant(auth, target.tenantId)) {
+      res.status(403).json({ error: 'Cross-tenant ticket modification denied.' });
       return;
     }
     if (
@@ -2743,7 +3352,8 @@ Provide:
   });
 
   // Field Technician Sign-Off & Ticket Completion Loop
-  app.post('/api/tickets/:id/complete', (req, res) => {
+  app.post('/api/tickets/:id/complete', requireRoles('platform_admin', 'epc_admin', 'dispatcher', 'field_tech'), (req, res) => {
+    const auth = getAuth(res);
     const { id } = req.params;
     const { resolutionNotes, partsUsed, safetyVerified, completionPhotoDataUrl } = req.body as {
       resolutionNotes?: string;
@@ -2754,6 +3364,10 @@ Provide:
     const target = state.tickets.find((t) => t.id === id);
     if (!target) {
       res.status(404).json({ error: 'Ticket not found' });
+      return;
+    }
+    if (!canAccessTenant(auth, target.tenantId)) {
+      res.status(403).json({ error: 'Cross-tenant ticket completion denied.' });
       return;
     }
 
@@ -2799,7 +3413,7 @@ Provide:
       ...state.toolLogs,
     ];
     broadcastState();
-    res.json({ ok: true, ticket: target, state: getOperationalState() });
+    res.json({ ok: true, ticket: target, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   // Predictive Failure Risk Scoring endpoint
@@ -2843,7 +3457,7 @@ Provide:
       state.switchboardQueue = buildSwitchboardWave(state.sites);
     }
     broadcastState();
-    res.json({ ok: true, switchboardQueue: state.switchboardQueue, state: getOperationalState() });
+    res.json({ ok: true, switchboardQueue: state.switchboardQueue, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   app.post('/api/switchboard/:callerId/action', (req, res) => {
@@ -2930,7 +3544,7 @@ Provide:
     }
 
     broadcastState();
-    res.json({ ok: true, caller, state: getOperationalState() });
+    res.json({ ok: true, caller, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   app.post('/api/switchboard/auto-triage-all', (_req, res) => {
@@ -2968,13 +3582,13 @@ Provide:
       }
     }
     broadcastState();
-    res.json({ ok: true, resolved, dispatched, state: getOperationalState() });
+    res.json({ ok: true, resolved, dispatched, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   app.post('/api/switchboard/clear', (_req, res) => {
     state.switchboardQueue = [];
     broadcastState();
-    res.json({ ok: true, state: getOperationalState() });
+    res.json({ ok: true, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   // Human Handoff — AI Whisper Brief synthesis (structured JSON)
@@ -3120,7 +3734,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       ].slice(0, 50);
 
       broadcastState();
-      res.json({ brief, state: getOperationalState() });
+      res.json({ brief, state: getOperationalState(getAuth(res).tenantScope) });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Failed to generate whisper brief.') });
     }
@@ -3180,7 +3794,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     'apac-south',
     'jp-east',
   ]);
-  app.patch('/api/compliance', (req, res) => {
+  app.patch('/api/compliance', requireRoles('platform_admin', 'epc_admin'), (req, res) => {
     const patch = (req.body ?? {}) as Record<string, unknown>;
     if (typeof patch.announceRecordingConsent === 'boolean') {
       state.compliance.announceRecordingConsent = patch.announceRecordingConsent;
@@ -3202,7 +3816,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   });
 
   // OEM Telemetry Connector Sync
-  app.post('/api/oem/sync', (req, res) => {
+  app.post('/api/oem/sync', requireRoles('platform_admin', 'epc_admin', 'dispatcher'), (req, res) => {
     const { connectorId } = req.body as { connectorId?: string };
     const connector = state.oemConnectors.find((c) => c.id === connectorId);
     if (!connector) {
@@ -3237,10 +3851,15 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
 
   // Warranty Claim Packet Export (enriched with linked call session, QA audit & SMS recap)
   app.get('/api/warranty-packet/:siteId', (req, res) => {
+    const auth = getAuth(res);
     const siteId = req.params.siteId.toUpperCase();
     const site = state.sites.find((s) => s.siteId.toUpperCase() === siteId);
     if (!site) {
       res.status(404).json({ error: 'Site not found' });
+      return;
+    }
+    if (!canAccessTenant(auth, site.tenantId)) {
+      res.status(403).json({ error: 'Cross-tenant warranty packet access denied.' });
       return;
     }
     const fault = site.activeFaultCode ? FAULT_CATALOG[site.activeFaultCode] : null;
@@ -3523,7 +4142,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       state.whatsappMessages = [...state.whatsappMessages, agentMsg];
       broadcastState();
 
-      res.json({ customerMsg, agentMsg, state: getOperationalState() });
+      res.json({ customerMsg, agentMsg, state: getOperationalState(getAuth(res).tenantScope) });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'WhatsApp triage failed.') });
     }
@@ -3727,7 +4346,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         hotspots,
         annotationSource,
         faultCode: site.activeFaultCode,
-        state: getOperationalState(),
+        state: getOperationalState(getAuth(res).tenantScope),
       });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Vision inspection failed.') });
@@ -3766,7 +4385,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     };
     state.vanInventory = [nextItem, ...state.vanInventory];
     broadcastState();
-    res.status(201).json({ ok: true, item: nextItem, state: getOperationalState() });
+    res.status(201).json({ ok: true, item: nextItem, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   app.patch('/api/inventory/:id', (req, res) => {
@@ -3793,7 +4412,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       item.truckId = truckId.trim().slice(0, 40);
     }
     broadcastState();
-    res.json({ ok: true, item, state: getOperationalState() });
+    res.json({ ok: true, item, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   // Bulk OEM Site Onboarding via CSV
@@ -3943,7 +4562,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     }
 
     broadcastState();
-    res.json({ ok: true, created, updated, skipped, state: getOperationalState() });
+    res.json({ ok: true, created, updated, skipped, state: getOperationalState(getAuth(res).tenantScope) });
   });
 
   // 30-Second Spoken Executive Morning Briefing
@@ -4055,17 +4674,32 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   });
 
   // Proactive Outbound Fault Calling Engine (Real Twilio Calls API when configured + public APP_URL; labeled demo fallback otherwise)
-  app.post('/api/outbound/trigger', async (req, res) => {
+  app.post('/api/outbound/trigger', requireRoles('platform_admin', 'epc_admin', 'dispatcher'), async (req, res) => {
     try {
+      const auth = getAuth(res);
       const { siteId, tenantId: requestedTenantId } = req.body as {
         siteId?: string;
         tenantId?: string;
       };
       const site = siteId
         ? state.sites.find((s) => s.siteId.toUpperCase() === siteId.trim().toUpperCase())
-        : state.sites[0];
+        : state.sites.find((s) => canAccessTenant(auth, s.tenantId));
       if (!site) {
         res.status(404).json({ error: `Site ${siteId} not found.` });
+        return;
+      }
+      if (!canAccessTenant(auth, site.tenantId)) {
+        recordAuditEvent({
+          actorId: auth.user.id,
+          actorEmail: auth.user.email,
+          actorRole: auth.user.role,
+          tenantId: auth.tenantScope,
+          action: 'outbound_trigger',
+          target: site.siteId,
+          status: 'denied',
+          detail: 'Cross-tenant outbound call trigger denied.',
+        });
+        res.status(403).json({ error: `Cross-tenant outbound trigger denied for site ${site.siteId}.` });
         return;
       }
       if (requestedTenantId && requestedTenantId !== 'EPC-ALL' && site.tenantId !== requestedTenantId) {
@@ -4078,6 +4712,16 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         });
         return;
       }
+      recordAuditEvent({
+        actorId: auth.user.id,
+        actorEmail: auth.user.email,
+        actorRole: auth.user.role,
+        tenantId: site.tenantId,
+        action: 'outbound_trigger',
+        target: site.siteId,
+        status: 'allowed',
+        detail: `Outbound trigger authorized for ${site.siteId}.`,
+      });
       const tenant = EPC_TENANTS.find((t) => t.tenantId === site.tenantId) ?? EPC_TENANTS[0];
       const offlineHrs = site.offlineHours || 2.0;
       const estimatedLoss = (
@@ -4135,7 +4779,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
           session: liveSession,
           reply: liveSession.summary,
           executedTools: [],
-          state: getOperationalState(),
+          state: getOperationalState(getAuth(res).tenantScope),
         });
         return;
       }
@@ -4187,7 +4831,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
         session,
         reply,
         executedTools,
-        state: getOperationalState(),
+        state: getOperationalState(getAuth(res).tenantScope),
       });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Outbound trigger failed.') });
@@ -4270,7 +4914,7 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
           finalReply ||
           'I have checked the system telemetry. Could you share any error code on the inverter display?',
         executedTools,
-        state: getOperationalState(),
+        state: getOperationalState(getAuth(res).tenantScope),
       });
     } catch (error) {
       res.status(500).json({ error: safeErrorMessage(error, 'Failed to run solar triage.') });
@@ -4334,39 +4978,90 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
     if (urlPath === '/live') {
+      const auth = resolveAuthFromToken(extractUpgradeToken(request));
+      if (!auth) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       if (liveWss.clients.size >= MAX_CONCURRENT_LIVE_STREAMS) {
         socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
+      (request as http.IncomingMessage & { solarfixAuth?: AuthContext }).solarfixAuth = auth;
       liveWss.handleUpgrade(request, socket, head, (ws) => liveWss.emit('connection', ws, request));
     } else if (urlPath === '/live-translate') {
+      const auth = resolveAuthFromToken(extractUpgradeToken(request));
+      if (!auth) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       if (translateWss.clients.size >= MAX_CONCURRENT_TRANSLATE_STREAMS) {
         socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
+      (request as http.IncomingMessage & { solarfixAuth?: AuthContext }).solarfixAuth = auth;
       translateWss.handleUpgrade(request, socket, head, (ws) =>
         translateWss.emit('connection', ws, request)
       );
     } else if (urlPath === '/twilio/media-stream') {
       if (twilioWss.clients.size >= MAX_CONCURRENT_TWILIO_STREAMS) {
+        recordAuditEvent({
+          actorId: 'twilio',
+          actorEmail: 'twilio-media-stream',
+          actorRole: 'twilio',
+          tenantId: 'EPC-ALL',
+          action: 'twilio_stream_upgrade',
+          target: '/twilio/media-stream',
+          status: 'denied',
+          detail: 'Rejected: concurrency limit reached.',
+        });
         socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
       const reqUrl = new URL(request.url || '/twilio/media-stream', 'http://localhost');
-      const verifiedToken = verifyTwilioStreamToken(reqUrl.searchParams.get('token'));
+      const verifiedToken = verifyTwilioStreamToken(reqUrl.searchParams.get('token'), {
+        consume: false,
+      });
       const queryTenant = reqUrl.searchParams.get('tenantId') || '';
       if (!verifiedToken || (queryTenant && verifiedToken.tenantId !== queryTenant)) {
+        recordAuditEvent({
+          actorId: 'twilio',
+          actorEmail: 'twilio-media-stream',
+          actorRole: 'twilio',
+          tenantId: queryTenant || 'EPC-ALL',
+          action: 'twilio_stream_upgrade',
+          target: '/twilio/media-stream',
+          status: 'denied',
+          detail: !verifiedToken
+            ? 'Rejected: missing, invalid, expired, or replayed stream token.'
+            : 'Rejected: tenant mismatch between query and signed stream token.',
+        });
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
+      consumeTwilioStreamJti(verifiedToken.jti);
+      (
+        request as http.IncomingMessage & {
+          verifiedTwilioToken?: { tenantId: string; callSid: string; jti: string; streamId: string };
+        }
+      ).verifiedTwilioToken = verifiedToken;
       twilioWss.handleUpgrade(request, socket, head, (ws) =>
         twilioWss.emit('connection', ws, request)
       );
     } else if (urlPath === '/ws/state') {
+      const auth = resolveAuthFromToken(extractUpgradeToken(request));
+      if (!auth) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      (request as http.IncomingMessage & { solarfixAuth?: AuthContext }).solarfixAuth = auth;
       stateWss.handleUpgrade(request, socket, head, (ws) => stateWss.emit('connection', ws, request));
     } else {
       const wsProto = request.headers['sec-websocket-protocol'] || '';
@@ -4382,9 +5077,14 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     }
   });
 
-  stateWss.on('connection', (ws) => {
-    stateSubscribers.add(ws);
-    ws.send(JSON.stringify({ type: 'state_update', state: getOperationalState() }));
+  stateWss.on('connection', (ws, request) => {
+    const auth = (request as http.IncomingMessage & { solarfixAuth?: AuthContext }).solarfixAuth;
+    if (!auth) {
+      ws.close(1008, 'Unauthorized');
+      return;
+    }
+    stateSubscribers.set(ws, { tenantScope: auth.tenantScope, userId: auth.user.id });
+    ws.send(JSON.stringify({ type: 'state_update', state: getOperationalState(auth.tenantScope) }));
     ws.on('close', () => stateSubscribers.delete(ws));
   });
 
@@ -4517,7 +5217,10 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
     const url = new URL(request.url || '/live', 'http://localhost');
     const voiceName = url.searchParams.get('voice') || 'Zephyr';
     const language = (url.searchParams.get('language') || 'auto') as LanguageCode;
-    const tenantId = url.searchParams.get('tenantId') || 'EPC-ALL';
+    const liveAuth = (request as http.IncomingMessage & { solarfixAuth?: AuthContext }).solarfixAuth;
+    const requestedTenantId = url.searchParams.get('tenantId') || 'EPC-ALL';
+    const tenantId =
+      liveAuth && liveAuth.tenantScope !== 'EPC-ALL' ? liveAuth.tenantScope : requestedTenantId;
 
     const callId = `CALL-${Math.floor(420 + Math.random() * 579)}`;
     const startedMs = Date.now();
@@ -4705,8 +5408,12 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
       return;
     }
 
-    const url = new URL(request.url || '/twilio/media-stream', 'http://localhost');
-    const verifiedToken = verifyTwilioStreamToken(url.searchParams.get('token'));
+    const verifiedToken =
+      (
+        request as http.IncomingMessage & {
+          verifiedTwilioToken?: { tenantId: string; callSid: string; jti: string; streamId: string };
+        }
+      ).verifiedTwilioToken ?? null;
     if (!verifiedToken) {
       twilioWs.close(1008, 'Unauthorized stream token');
       return;
@@ -4816,9 +5523,27 @@ ${transcriptText || `${site.customerName} called about ${site.siteId} (${site.in
           media?: { payload: string };
         };
         if (msg.event === 'start' && msg.start) {
+          const startCallSid = String(msg.start.callSid || '').trim();
+          if (verifiedToken.callSid && startCallSid && startCallSid !== verifiedToken.callSid) {
+            recordAuditEvent({
+              actorId: 'twilio',
+              actorEmail: 'twilio-media-stream',
+              actorRole: 'twilio',
+              tenantId,
+              action: 'twilio_callsid_mismatch',
+              target: verifiedToken.streamId || callId,
+              status: 'denied',
+              detail: 'Rejected Twilio start event: CallSid does not match signed stream token.',
+            });
+            sessionRecord.outcome = 'technical_failure';
+            sessionRecord.summary = 'Stream rejected due to CallSid mismatch.';
+            broadcastState();
+            twilioWs.close(1008, 'CallSid mismatch');
+            return;
+          }
           streamSid = msg.start.streamSid;
-          if (msg.start.callSid && !sessionRecord.twilioCallSid) {
-            sessionRecord.twilioCallSid = msg.start.callSid;
+          if (startCallSid && !sessionRecord.twilioCallSid) {
+            sessionRecord.twilioCallSid = startCallSid;
           }
           geminiSession?.sendRealtimeInput({
             text: 'A caller just connected on the phone line. Greet them per policy and ask for their name or site ID.',

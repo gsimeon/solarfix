@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { appendAuthQueryParam } from '../lib/apiAuth';
 import {
   AlertCircle,
   AlertTriangle,
@@ -137,10 +138,11 @@ export const CallRecordingPlayer: React.FC<CallRecordingPlayerProps> = ({
     }
   }, [session.id]);
 
-  const activeAudioUrl =
+  const rawAudioUrl =
     audioTrack === 'english' && session.englishRecordingAvailable
       ? session.englishRecordingUrl
       : session.recordingUrl;
+  const activeAudioUrl = rawAudioUrl ? appendAuthQueryParam(rawAudioUrl) : undefined;
 
   const activeHasAudio =
     audioTrack === 'english' ? Boolean(session.englishRecordingAvailable) : Boolean(session.recordingAvailable);

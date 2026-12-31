@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { appendAuthQueryParam } from '../lib/apiAuth';
 import { LanguageCode } from '../shared/solarData';
 
 export type TranslateBridgeStatus = 'idle' | 'connecting' | 'live' | 'error';
@@ -172,7 +173,9 @@ export function useLiveTranslateBridge() {
 
         const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(
-          `${wsProto}//${window.location.host}/live-translate?targetLang=${encodeURIComponent(chosenTargetLang)}&voice=Kore`
+          appendAuthQueryParam(
+            `${wsProto}//${window.location.host}/live-translate?targetLang=${encodeURIComponent(chosenTargetLang)}&voice=Kore`
+          )
         );
         wsRef.current = ws;
 

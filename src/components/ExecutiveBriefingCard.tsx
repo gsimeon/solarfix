@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
@@ -129,7 +130,7 @@ export const ExecutiveBriefingCard: React.FC<ExecutiveBriefingCardProps> = ({
     setError(null);
     stopAllPlayback();
     try {
-      const res = await fetch('/api/analytics/executive-briefing', {
+      const res = await apiFetch('/api/analytics/executive-briefing', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tenantId: activeTenant.tenantId }),

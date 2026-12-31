@@ -5,6 +5,7 @@ import {
   Cpu,
   Globe2,
   Languages,
+  LogOut,
   Menu,
   MessageSquare,
   PhoneCall,
@@ -58,6 +59,18 @@ import { WhatsAppChannelView } from './components/WhatsAppChannelView';
 import { FleetDispatchView } from './components/FleetDispatchView';
 import { TwilioFastApiView } from './components/TwilioFastApiView';
 import { StartupBlueprintView } from './components/StartupBlueprintView';
+import { AuthGate } from './components/AuthGate';
+import {
+  apiFetch,
+  appendAuthQueryParam,
+  setAuthToken,
+  setUnauthorizedHandler,
+} from './lib/apiAuth';
+import {
+  AuthenticatedUser,
+  AuthStatusResponse,
+  ROLE_LABELS,
+} from './shared/authTypes';
 
 type NavTab =
   | 'live-desk'
@@ -138,6 +151,8 @@ export default function App() {
   const [vanInventory, setVanInventory] = useState<VanInventoryItem[]>(INITIAL_VAN_INVENTORY);
   const [geminiConfigured, setGeminiConfigured] = useState(true);
   const [twilioConfigured, setTwilioConfigured] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthenticatedUser | null>(null);
   const [resetting, setResetting] = useState(false);
   const [queuedSignOffs, setQueuedSignOffs] = useState<QueuedSignOff[]>([]);
   const [syncingQueue, setSyncingQueue] = useState(false);
@@ -221,7 +236,7 @@ export default function App() {
       return;
     }
     try {
-      const res = await fetch('/api/state');
+      const res = await apiFetch('/api/state');
       if (res.ok) {
         const data = await res.json();
         applyServerState(data);
@@ -259,10 +274,46 @@ export default function App() {
     }
   }, [handleSyncOfflineQueue, isOnline, queuedSignOffs.length, syncingQueue]);
 
+  const loadAuthStatus = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/auth/status');
+      if (res.ok) {
+        const data = (await res.json()) as AuthStatusResponse;
+        setAuthStatus(data);
+        return;
+      }
+    } catch {
+      // Fallback
+    }
+    setAuthStatus({
+      needsSetup: false,
+      envAdminConfigured: false,
+      apiKeyProtectionEnabled: false,
+      twilioSignatureEnforced: false,
+    });
+  }, []);
+
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setCurrentUser(null);
+      void loadAuthStatus();
+    });
+    void loadAuthStatus();
+    return () => {
+      setUnauthorizedHandler(null);
+    };
+  }, [loadAuthStatus]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    if (currentUser.role !== 'platform_admin') {
+      setSelectedTenantId(currentUser.tenantId);
+    }
     void fetchState();
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const stateWs = new WebSocket(`${wsProto}//${window.location.host}/ws/state`);
+    const wsUrl = appendAuthQueryParam(`${wsProto}//${window.location.host}/ws/state`);
+    const stateWs = new WebSocket(wsUrl);
     stateWs.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as {
@@ -277,7 +328,26 @@ export default function App() {
       }
     };
     return () => stateWs.close();
-  }, [applyServerState, fetchState]);
+  }, [applyServerState, currentUser, fetchState]);
+
+  const handleAuthenticated = useCallback((token: string, user: AuthenticatedUser) => {
+    setAuthToken(token);
+    setCurrentUser(user);
+    if (user.role !== 'platform_admin') {
+      setSelectedTenantId(user.tenantId);
+    }
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session regardless
+    }
+    setAuthToken(null);
+    setCurrentUser(null);
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
 
   const voiceState = useGeminiLiveVoice(fetchState);
 
@@ -286,7 +356,7 @@ export default function App() {
     try {
       await clearOfflineFieldCaches();
       setQueuedSignOffs([]);
-      const res = await fetch('/api/reset-demo', { method: 'POST' });
+      const res = await apiFetch('/api/reset-demo', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         if (data.state) applyServerState(data.state);
@@ -302,7 +372,7 @@ export default function App() {
       setActiveTab('handoff');
       const site = sites.find((s) => s.siteId === siteId);
       try {
-        const res = await fetch('/api/handoff/whisper-brief', {
+        const res = await apiFetch('/api/handoff/whisper-brief', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -363,6 +433,7 @@ export default function App() {
           <select
             id="epc-tenant-select"
             value={selectedTenantId}
+            disabled={Boolean(currentUser && currentUser.role !== 'platform_admin')}
             onChange={(e) => {
               const nextId = e.target.value;
               setSelectedTenantId(nextId);
@@ -371,9 +442,12 @@ export default function App() {
                 voiceState.setLanguage(t.defaultLanguage);
               }
             }}
-            className="w-full h-9 px-2.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+            className="w-full h-9 px-2.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 disabled:opacity-70"
           >
-            {EPC_TENANTS.map((t) => (
+            {(currentUser && currentUser.role !== 'platform_admin'
+              ? EPC_TENANTS.filter((t) => t.tenantId === currentUser.tenantId)
+              : EPC_TENANTS
+            ).map((t) => (
               <option key={t.tenantId} value={t.tenantId}>
                 {t.name}
               </option>
@@ -430,20 +504,47 @@ export default function App() {
         </nav>
       </div>
 
-      <div className="pt-4 border-t border-slate-200 flex items-center gap-3">
-        <img
-          src="/src/assets/images/field_technician_avatar_1796499531517.jpg"
-          alt="Maya Lin, Master Solar Field Engineer"
-          referrerPolicy="no-referrer"
-          className="w-10 h-10 rounded-full object-cover border border-slate-200 shrink-0"
-        />
-        <div className="min-w-0">
-          <p className="text-xs font-semibold text-slate-900 truncate">Maya Lin</p>
-          <p className="text-xs text-slate-500 truncate">Global Dispatch Lead</p>
+      <div className="pt-4 border-t border-slate-200 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img
+            src="/src/assets/images/field_technician_avatar_1796499531517.jpg"
+            alt={currentUser?.name || 'SolarFix operator'}
+            referrerPolicy="no-referrer"
+            className="w-9 h-9 rounded-full object-cover border border-slate-200 shrink-0"
+          />
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-slate-900 truncate">
+              {currentUser?.name || 'Operator'}
+            </p>
+            <p className="text-[11px] text-slate-500 truncate">
+              {currentUser ? ROLE_LABELS[currentUser.role] : 'Dispatch'}
+            </p>
+          </div>
         </div>
+        <button
+          type="button"
+          onClick={() => void handleLogout()}
+          title="Sign out"
+          aria-label="Sign out"
+          className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
+        >
+          <LogOut className="w-4 h-4" />
+        </button>
       </div>
     </div>
   );
+
+  if (!authStatus) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-xs text-slate-500">
+        Loading SolarFix Voice…
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <AuthGate authStatus={authStatus} onAuthenticated={handleAuthenticated} />;
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex">
@@ -478,15 +579,17 @@ export default function App() {
 
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
-            <button
-              type="button"
-              disabled={resetting}
-              onClick={() => void handleResetDemo()}
-              className="h-9 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              {resetting ? 'Resetting…' : 'Reset Demo'}
-            </button>
+            {currentUser?.role === 'platform_admin' && (
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void handleResetDemo()}
+                className="h-9 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {resetting ? 'Resetting…' : 'Reset Demo'}
+              </button>
+            )}
           </div>
         </header>
 

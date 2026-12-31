@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useState } from 'react';
 import { Check, Copy, Database, Download, Play, Server, PhoneCall } from 'lucide-react';
 
@@ -37,7 +38,7 @@ export const TwilioFastApiView: React.FC = () => {
   const handleDownloadSqlite = async () => {
     setDownloadingSql(true);
     try {
-      const res = await fetch('/api/export/sqlite-schema');
+      const res = await apiFetch('/api/export/sqlite-schema');
       if (!res.ok) throw new Error('Failed to export SQLite schema.');
       const sql = await res.text();
       const blob = new Blob([sql], { type: 'application/sql;charset=utf-8' });
@@ -66,7 +67,7 @@ export const TwilioFastApiView: React.FC = () => {
   const testTwimlWebhook = async () => {
     setTestingTwiml(true);
     try {
-      const res = await fetch('/api/twilio/voice', { method: 'POST' });
+      const res = await apiFetch('/api/twilio/voice', { method: 'POST' });
       const xml = await res.text();
       setTwimlResponse(xml);
     } finally {

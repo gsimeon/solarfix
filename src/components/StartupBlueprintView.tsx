@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useState } from 'react';
 import { Download, Send } from 'lucide-react';
 import { STARTUP_BLUEPRINT_SECTIONS, StrategySection } from '../shared/startupBlueprint';
@@ -16,7 +17,7 @@ export const StartupBlueprintView: React.FC = () => {
     if (!question.trim()) return;
     setLoadingAdvisor(true);
     try {
-      const res = await fetch('/api/ai/strategy-advisor', {
+      const res = await apiFetch('/api/ai/strategy-advisor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

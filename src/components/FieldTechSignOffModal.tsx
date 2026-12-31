@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -147,7 +148,7 @@ export const FieldTechSignOffModal: React.FC<FieldTechSignOffModalProps> = ({
     }
 
     try {
-      const res = await fetch(`/api/tickets/${encodeURIComponent(ticket.id)}/complete`, {
+      const res = await apiFetch(`/api/tickets/${encodeURIComponent(ticket.id)}/complete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),

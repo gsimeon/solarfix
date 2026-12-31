@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -71,7 +72,7 @@ export const VanInventoryAndImportPanel: React.FC<VanInventoryAndImportPanelProp
     setAdjustingId(itemId);
     setInventoryError(null);
     try {
-      const res = await fetch(`/api/inventory/${encodeURIComponent(itemId)}`, {
+      const res = await apiFetch(`/api/inventory/${encodeURIComponent(itemId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ delta }),
@@ -95,7 +96,7 @@ export const VanInventoryAndImportPanel: React.FC<VanInventoryAndImportPanelProp
     setAddingPart(true);
     setInventoryError(null);
     try {
-      const res = await fetch('/api/inventory', {
+      const res = await apiFetch('/api/inventory', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -156,7 +157,7 @@ export const VanInventoryAndImportPanel: React.FC<VanInventoryAndImportPanelProp
     setImportNotice(null);
     setImportError(null);
     try {
-      const res = await fetch('/api/sites/import-csv', {
+      const res = await apiFetch('/api/sites/import-csv', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ csvText }),

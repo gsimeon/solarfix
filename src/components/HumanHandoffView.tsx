@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useState } from 'react';
 import {
   AlertTriangle,
@@ -95,7 +96,7 @@ export const HumanHandoffView: React.FC<HumanHandoffViewProps> = ({
     setGeneratingBrief(true);
     setBriefError(null);
     try {
-      const res = await fetch('/api/handoff/whisper-brief', {
+      const res = await apiFetch('/api/handoff/whisper-brief', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -120,7 +121,7 @@ export const HumanHandoffView: React.FC<HumanHandoffViewProps> = ({
   };
 
   const handleUpdateBriefStatus = async (id: string, status: HandoffBrief['status']) => {
-    await fetch(`/api/handoff/${encodeURIComponent(id)}`, {
+    await apiFetch(`/api/handoff/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
@@ -138,7 +139,7 @@ export const HumanHandoffView: React.FC<HumanHandoffViewProps> = ({
     if (!trimmed) return;
     setTranslating(true);
     try {
-      const res = await fetch('/api/ai/translate-turn', {
+      const res = await apiFetch('/api/ai/translate-turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: trimmed, sourceLang: src, targetLang: tgt }),

@@ -1,3 +1,4 @@
+import { apiFetch } from './apiAuth';
 import { DispatchTicket, SolarSite } from '../shared/solarData';
 
 export interface QueuedSignOff {
@@ -206,7 +207,7 @@ export async function flushQueuedSignOffs(): Promise<{
 
   for (const item of queue) {
     try {
-      const res = await fetch(`/api/tickets/${encodeURIComponent(item.ticketId)}/complete`, {
+      const res = await apiFetch(`/api/tickets/${encodeURIComponent(item.ticketId)}/complete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
@@ -47,7 +48,7 @@ export const MultiCallerSwitchboard: React.FC<MultiCallerSwitchboardProps> = ({
     setNotice(null);
     setTickSec(0);
     try {
-      const res = await fetch('/api/switchboard/simulate', {
+      const res = await apiFetch('/api/switchboard/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode }),
@@ -69,7 +70,7 @@ export const MultiCallerSwitchboard: React.FC<MultiCallerSwitchboardProps> = ({
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/switchboard/auto-triage-all', { method: 'POST' });
+      const res = await apiFetch('/api/switchboard/auto-triage-all', { method: 'POST' });
       if (res.ok) {
         const data = (await res.json()) as { resolved?: number; dispatched?: number };
         setNotice(
@@ -89,7 +90,7 @@ export const MultiCallerSwitchboard: React.FC<MultiCallerSwitchboardProps> = ({
     setBusyCallerId(caller.id);
     setNotice(null);
     try {
-      const res = await fetch(`/api/switchboard/${encodeURIComponent(caller.id)}/action`, {
+      const res = await apiFetch(`/api/switchboard/${encodeURIComponent(caller.id)}/action`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
@@ -109,7 +110,7 @@ export const MultiCallerSwitchboard: React.FC<MultiCallerSwitchboardProps> = ({
     setBusy(true);
     setNotice(null);
     try {
-      await fetch('/api/switchboard/clear', { method: 'POST' });
+      await apiFetch('/api/switchboard/clear', { method: 'POST' });
       setTickSec(0);
       onRefreshState();
     } finally {

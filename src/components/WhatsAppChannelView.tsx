@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/apiAuth';
 import React, { useRef, useState } from 'react';
 import {
   Camera,
@@ -56,7 +57,7 @@ export const WhatsAppChannelView: React.FC<WhatsAppChannelViewProps> = ({
   }) => {
     setSending(true);
     try {
-      await fetch('/api/whatsapp/simulate', {
+      await apiFetch('/api/whatsapp/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -97,7 +98,7 @@ export const WhatsAppChannelView: React.FC<WhatsAppChannelViewProps> = ({
   const handleOutboundTrigger = async (siteId: string) => {
     setTriggeringSiteId(siteId);
     try {
-      await fetch('/api/outbound/trigger', {
+      await apiFetch('/api/outbound/trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ siteId }),
